@@ -4,8 +4,8 @@
   (import "../src/const.anl" (only cipher_aes128 cipher_aes256 cipher_chacha20))
   (import "../src/util.anl"
     (only buf_new buf_out buf_from_string buf_from_hex buf_from_hex_padded
-          b_take_string b_slice_to_string b_len b_set_len b_get_u64 hex_encode_buf
-          hex_encode_str rd_u8 varint_get b_ptr_at))
+          b_take_string b_slice_to_string b_len b_set_len b_get_u64 b_get_u8 b_set_u8
+          hex_encode_buf hex_encode_str rd_u8 varint_get b_ptr_at))
   (import "../src/aead.anl"
     (only cipher_initial cipher_init_raw_key_iv_hp cipher_free cipher_init_from_secret cipher_init_from_secret_str
           cipher_is_ready hkdf_extract hkdf_expand_label_str cipher_update_inplace))
@@ -21,6 +21,67 @@
     (if ok
       (do (print "PASS ") (println name))
       (do (print "FAIL ") (println name) (abort)))
+    (return (const unit)))
+
+
+  (fn t_one_cipher
+    (params (kname string) (kind u64) (seclen u64))
+    (ret unit)
+    (effects io alloc abort)
+    (let secret (str.repeat "k" seclen))
+    (let tx (call cipher_init_from_secret_str kind (const bool true) secret))
+    (let rx (call cipher_init_from_secret_str kind (const bool false) secret))
+    (call chk (str.concat kname " ready")
+      (and (call cipher_is_ready tx) (call cipher_is_ready rx)))
+    (let dcid "01234567")
+    (let payload "hello quic aead payload!")
+    (let pb (call buf_from_string payload))
+    (let out (call buf_out (const u64 128)))
+    (let n (call seal_short out dcid (const u64 4660) (const u64 2)
+             (const bool false) (const bool false) pb (const u64 0)
+             (str.len payload) tx))
+    (call chk (str.concat kname " seal_short") (gt n (const u64 0)))
+    (let raw (call b_slice_to_string out (const u64 0) n))
+    (let hdr (call pkt_parse_short raw (const u64 0) n (const u64 8)))
+    (call chk (str.concat kname " parse_short") (get hdr ok))
+    (let op (call pkt_open_str raw (const u64 0) n hdr rx (const u64 0) (const bool false)))
+    (call chk (str.concat kname " open pn")
+      (and (get op ok) (eq (get op pn) (const u64 4660))))
+    (call chk (str.concat kname " open payload") (str.eq (get op plaintext) payload))
+    (drop op)
+    ;; Tampered authentication tag must be rejected.
+    (let bb (call buf_from_string raw))
+    (let last (call b_get_u8 bb (sub n (const u64 1))))
+    (let w0 (call b_set_u8 bb (sub n (const u64 1)) (cast wrap u8 (bxor (cast wrap u64 last) (const u64 1)))))
+    (let bad (call b_slice_to_string bb (const u64 0) n))
+    (let hdr2 (call pkt_parse_short bad (const u64 0) n (const u64 8)))
+    (let op2 (call pkt_open_str bad (const u64 0) n hdr2 rx (const u64 0) (const bool false)))
+    (call chk (str.concat kname " tamper rejected") (not (get op2 ok)))
+    (drop op2)
+    (bytes.free bb)
+    ;; Key update round-trip (RFC 9001 section 6.1).
+    (call chk (str.concat kname " key update derive")
+      (and (call cipher_update_inplace tx) (call cipher_update_inplace rx)))
+    (let pb2 (call buf_from_string payload))
+    (let out2 (call buf_out (const u64 128)))
+    (let n2 (call seal_short out2 dcid (const u64 4661) (const u64 2)
+              (const bool true) (const bool false) pb2 (const u64 0)
+              (str.len payload) tx))
+    (call chk (str.concat kname " key update seal") (gt n2 (const u64 0)))
+    (let raw2 (call b_slice_to_string out2 (const u64 0) n2))
+    (let hdr3 (call pkt_parse_short raw2 (const u64 0) n2 (const u64 8)))
+    (let op3 (call pkt_open_str raw2 (const u64 0) n2 hdr3 rx (const u64 4660) (const bool true)))
+    (call chk (str.concat kname " key update open")
+      (and (get op3 ok)
+           (and (eq (get op3 pn) (const u64 4661))
+                (str.eq (get op3 plaintext) payload))))
+    (drop op3)
+    (bytes.free pb)
+    (bytes.free pb2)
+    (bytes.free out)
+    (bytes.free out2)
+    (call cipher_free tx)
+    (call cipher_free rx)
     (return (const unit)))
 
   (fn main
@@ -118,6 +179,9 @@
     (let cu (call cipher_update_inplace c5b))
     (call chk "A.5 key update succeeds" (call cipher_is_ready c5b))
     (call cipher_free c5b)
+    (call t_one_cipher "AES-128-GCM" (call cipher_aes128) (const u64 32))
+    (call t_one_cipher "AES-256-GCM" (call cipher_aes256) (const u64 48))
+    (call t_one_cipher "ChaCha20-Poly1305" (call cipher_chacha20) (const u64 32))
     (print "ALL RFC 9001 VECTORS PASSED")
     (println "")
     (return (const u32 0))))

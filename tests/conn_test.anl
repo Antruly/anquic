@@ -7,6 +7,7 @@
           conn_error_code conn_event_pop conn_local_cid conn_peer_cid stream_write
           stream_read stream_fin conn_close_app close conn_free conn_config conn_event
           conn_tx_key_update conn_path_challenge conn_peer_params))
+  (import "../src/util.anl" (only buf_out b_take_string buf_from_string b_slice_to_string))
 
   (fn chk
     (params (name string) (ok bool))
@@ -207,11 +208,114 @@
     (call conn_free hs)
     (return (const unit)))
 
+
+  (fn test_vn
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    ;; Unknown version long-header datagram of 1200 bytes.
+    (let hb (call buf_out (const u64 1200)))
+    (let b0 (bytes.append_u8 hb (const u32 192)))
+    (let b1 (bytes.append_u8 hb (const u32 0)))
+    (let b2 (bytes.append_u8 hb (const u32 0)))
+    (let b3 (bytes.append_u8 hb (const u32 0)))
+    (let b4 (bytes.append_u8 hb (const u32 2)))
+    (let b5 (bytes.append_u8 hb (const u32 8)))
+    (let b6 (bytes.append_str hb "abcdefgh"))
+    (let b7 (bytes.append_u8 hb (const u32 4)))
+    (let b8 (bytes.append_str hb "wxyz"))
+    (let b9 (bytes.append_str hb (str.repeat "x" (const u64 1181))))
+    (let dg (call b_take_string hb))
+    (let er (call conn_recv hs dg (const u64 0) (str.len dg) now))
+    (let vn (call conn_send hs now))
+    (call chk "VN response generated" (and (eq er (const u64 0)) (gt (str.len vn) (const u64 0))))
+    (call chk "VN long header bit" (ne (band (cast wrap u64 (str.byte_at vn (const u64 0))) (const u64 128)) (const u64 0)))
+    (call chk "VN version zero"
+      (and
+        (eq (str.byte_at vn (const u64 1)) (const u8 0))
+        (and
+          (eq (str.byte_at vn (const u64 2)) (const u8 0))
+          (and (eq (str.byte_at vn (const u64 3)) (const u8 0)) (eq (str.byte_at vn (const u64 4)) (const u8 0))))))
+    ;; VN DCID is client's SCID (wxyz), SCID is client's DCID (abcdefgh).
+    (call chk "VN cid swap"
+      (and
+        (eq (str.byte_at vn (const u64 5)) (const u8 4))
+        (and
+          (str.eq (str.slice vn (const u64 6) (const u64 4)) "wxyz")
+          (and
+            (eq (str.byte_at vn (const u64 10)) (const u8 8))
+            (str.eq (str.slice vn (const u64 11) (const u64 8)) "abcdefgh")))))
+    (call conn_free hs)
+    ;; Small unknown-version datagram (<1200) must not trigger a VN response.
+    (let hs2 (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let hb2 (call buf_out (const u64 500)))
+    (let c0 (bytes.append_u8 hb2 (const u32 192)))
+    (let c1 (bytes.append_u8 hb2 (const u32 0)))
+    (let c2 (bytes.append_u8 hb2 (const u32 0)))
+    (let c3 (bytes.append_u8 hb2 (const u32 0)))
+    (let c4 (bytes.append_u8 hb2 (const u32 2)))
+    (let c5 (bytes.append_u8 hb2 (const u32 8)))
+    (let c6 (bytes.append_str hb2 "abcdefgh"))
+    (let c7 (bytes.append_u8 hb2 (const u32 4)))
+    (let c8 (bytes.append_str hb2 "wxyz"))
+    (let c9 (bytes.append_str hb2 (str.repeat "x" (const u64 481))))
+    (let dg2 (call b_take_string hb2))
+    (let er2 (call conn_recv hs2 dg2 (const u64 0) (str.len dg2) now))
+    (let vn2 (call conn_send hs2 now))
+    (call chk "VN suppressed below 1200" (and (eq er2 (const u64 0)) (eq (str.len vn2) (const u64 0))))
+    (call conn_free hs2)
+    (return (const unit)))
+
+  (fn test_stateless_reset
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let i (const u64 0))
+    (while (and (lt i (const u64 30)) (not (and (call conn_handshake_complete hc) (call conn_handshake_complete hs))))
+      (do
+        (let a (call pump hc hs now))
+        (let b (call pump hs hc now))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (let p1 (call pump hc hs now))
+    (let p2 (call pump hs hc now))
+    (let pp (call conn_peer_params hc))
+    (let hasrt (get pp has_reset_token))
+    (let rt (get pp reset_token))
+    (drop pp)
+    (call chk "server advertised reset token" (and hasrt (eq (str.len rt) (const u64 16))))
+    (let hb (call buf_out (const u64 21)))
+    (let z0 (bytes.append_u8 hb (const u32 64)))
+    (let z1 (bytes.append_u8 hb (const u32 0)))
+    (let z2 (bytes.append_u8 hb (const u32 0)))
+    (let z3 (bytes.append_u8 hb (const u32 0)))
+    (let z4 (bytes.append_u8 hb (const u32 0)))
+    (let z5 (bytes.append_str hb rt))
+    (let dg (call b_take_string hb))
+    (let er (call conn_recv hc dg (const u64 0) (str.len dg) now))
+    (call chk "stateless reset closes peer" (and (eq er (const u64 0)) (call conn_is_closing hc)))
+    (let saw (const bool false))
+    (let g (const bool true))
+    (while g
+      (do
+        (let ev (call conn_event_pop hc))
+        (if (get ev has)
+          (do (if (eq (get ev kind) (const u64 5)) (do (set saw (const bool true))) (do)))
+          (do (set g (const bool false))))
+        (drop ev)))
+    (call chk "stateless reset event" saw)
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
   (fn main
     (params) (ret u32) (effects io alloc abort)
     (call test_handshake_streams)
     (call test_loss_recovery)
     (call test_close_draining)
+    (call test_vn)
+    (call test_stateless_reset)
     (print "ALL CONNECTION TESTS PASSED")
     (println "")
     (return (const u32 0))))

@@ -111,6 +111,32 @@
     (let bh (call buf_from_hex hx))
     (return (call b_take_string bh)))
 
+
+  (fn
+    t_intervals
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (let h (call iv_new))
+    (let r1 (call iv_add h (const u64 0) (const u64 0) (const u64 10)))
+    (call chk "iv add first" (and (get r1 ok) (and (eq (get r1 count) (const u64 1)) (eq (call iv_contig h (const u64 1)) (const u64 10)))))
+    (let r2 (call iv_add h (const u64 1) (const u64 20) (const u64 5)))
+    (call chk "iv add gap" (and (eq (get r2 count) (const u64 2)) (eq (call iv_contig h (const u64 2)) (const u64 10))))
+    (let r3 (call iv_add h (const u64 2) (const u64 10) (const u64 10)))
+    (call chk "iv bridge merges" (and (eq (get r3 count) (const u64 1)) (eq (call iv_contig h (const u64 1)) (const u64 25))))
+    (let r4 (call iv_add h (const u64 1) (const u64 5) (const u64 7)))
+    (call chk "iv overlap duplicate" (and (eq (get r4 count) (const u64 1)) (eq (call iv_contig h (const u64 1)) (const u64 25))))
+    (let r5 (call iv_add h (const u64 1) (const u64 40) (const u64 10)))
+    (let r6 (call iv_add h (const u64 2) (const u64 30) (const u64 2)))
+    (let r7 (call iv_add h (const u64 3) (const u64 32) (const u64 8)))
+    (call chk "iv merge adjacent" (and (eq (get r7 count) (const u64 2)) (eq (call iv_contig h (const u64 2)) (const u64 25))))
+    (let r8 (call iv_add h (const u64 2) (const u64 0) (const u64 0)))
+    (call chk "iv zero len noop" (and (get r8 ok) (eq (get r8 count) (const u64 2))))
+    (let r9 (call iv_add h (const u64 2) (const u64 18446744073709551615) (const u64 2)))
+    (call chk "iv overflow rejected" (and (not (get r9 ok)) (eq (get r9 count) (const u64 2))))
+    (bytes.free h)
+    (return (const unit)))
+
   (fn
     t_varint
     (params)
@@ -654,12 +680,195 @@
     (call chk "stream append" okw)
     (call chk "stream send len" (eq (call b_get_u64 tbl (add slot (call s_send_len))) (const u64 6)))
     (return (const unit)))
+
+  (fn
+    t_rfc9000
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    ;; RFC 9000 Appendix A.1 variable-length integer decoding examples.
+    (let v25 (call hexs "25"))
+    (let r25 (call varint_get v25 (const u64 0) (const u64 1)))
+    (call
+      chk
+      "RFC9000 varint 1-byte 0x25"
+      (and
+        (get r25 ok)
+        (and (eq (get r25 val) (const u64 37)) (eq (get r25 next) (const u64 1)))))
+    (let v16 (call hexs "7bbd"))
+    (let r16 (call varint_get v16 (const u64 0) (const u64 2)))
+    (call
+      chk
+      "RFC9000 varint 2-byte 0x7bbd"
+      (and (get r16 ok) (and (eq (get r16 val) (const u64 15293)) (eq (get r16 next) (const u64 2)))))
+    (let v32 (call hexs "9d7f3e7d"))
+    (let r32 (call varint_get v32 (const u64 0) (const u64 4)))
+    (call
+      chk
+      "RFC9000 varint 4-byte 0x9d7f3e7d"
+      (and
+        (get r32 ok)
+        (and (eq (get r32 val) (const u64 494878333)) (eq (get r32 next) (const u64 4)))))
+    (let v64 (call hexs "c2197c5eff14e88c"))
+    (let r64 (call varint_get v64 (const u64 0) (const u64 8)))
+    (call
+      chk
+      "RFC9000 varint 8-byte 0xc2197c5eff14e88c"
+      (and
+        (get r64 ok)
+        (and (eq (get r64 val) (const u64 151288809941952652)) (eq (get r64 next) (const u64 8)))))
+    ;; RFC 9000 Appendix A.3 packet number decode example.
+    (call
+      chk
+      "RFC9000 A.3 pn 0xa82f30ea/0x9b32"
+      (eq
+        (call decode_pn (const u64 2821665002) (const bool true) (const u64 39730) (const u64 2))
+        (const u64 2821692210)))
+    ;; ngtcp2 tests/ngtcp2_pkt_test.c adjust_pkt_num vectors.
+    (call
+      chk
+      "ngtcp2 pn adjust 0xaa82f30e"
+      (eq
+        (call decode_pn (const u64 2860708622) (const bool true) (const u64 8084) (const u64 2))
+        (const u64 2860720020)))
+    (call
+      chk
+      "ngtcp2 pn adjust low"
+      (and
+        (eq (call decode_pn (const u64 256) (const bool true) (const u64 255) (const u64 1)) (const u64 255))
+        (and
+          (eq (call decode_pn (const u64 511) (const bool true) (const u64 255) (const u64 1)) (const u64 511))
+          (and
+            (eq (call decode_pn (const u64 4096) (const bool true) (const u64 255) (const u64 1)) (const u64 4095))
+            (and
+              (eq (call decode_pn (const u64 0) (const bool true) (const u64 128) (const u64 1)) (const u64 128))
+              (and
+                (eq (call decode_pn (const u64 255) (const bool true) (const u64 250) (const u64 1)) (const u64 250))
+                (eq (call decode_pn (const u64 50) (const bool true) (const u64 8) (const u64 1)) (const u64 8))))))))
+    ;; ngtcp2 stream frame vectors: 8-byte offset + 20-byte payload.
+    (let hs (call buf_out (const u64 128)))
+    (call
+      frame_put_stream
+      hs
+      (const u64 4059231220)
+      (const u64 3599207285646620664)
+      (const bool false)
+      (str.repeat "A" (const u64 20)))
+    (let ss (call b_take_string hs))
+    (let fs (call frame_parse ss (const u64 0) (str.len ss)))
+    (call
+      chk
+      "ngtcp2 stream frame large fields"
+      (and
+        (get fs ok)
+        (and
+          (eq (get fs ftype) (const u64 14))
+          (and
+            (eq (get fs stream_id) (const u64 4059231220))
+            (and
+              (eq (get fs offset) (const u64 3599207285646620664))
+              (and (eq (get fs length) (const u64 20)) (eq (get fs next) (const u64 38))))))))
+    (drop fs)
+    ;; Every truncated prefix of a length-bearing STREAM frame must fail.
+    (let k (const u64 1))
+    (let trunc_ok (const bool true))
+    (while (lt k (const u64 38))
+      (do
+        (let piece (str.slice ss (const u64 0) k))
+        (let ft (call frame_parse piece (const u64 0) k))
+        (if (get ft ok) (do (set trunc_ok (const bool false))) (do))
+        (drop ft)
+        (set k (add k (const u64 1)))))
+    (call chk "ngtcp2 stream frame truncations rejected" trunc_ok)
+    ;; No offset, 1-byte stream id.
+    (let hs2 (call buf_out (const u64 64)))
+    (call
+      frame_put_stream
+      hs2
+      (const u64 49)
+      (const u64 0)
+      (const bool false)
+      (str.repeat "A" (const u64 20)))
+    (let ss2 (call b_take_string hs2))
+    (let fs2 (call frame_parse ss2 (const u64 0) (str.len ss2)))
+    (call
+      chk
+      "ngtcp2 stream frame no offset"
+      (and
+        (get fs2 ok)
+        (and
+          (eq (get fs2 stream_id) (const u64 49))
+          (and (eq (get fs2 offset) (const u64 0)) (and (eq (get fs2 length) (const u64 20)) (eq (get fs2 next) (const u64 23)))))))
+    (drop fs2)
+    ;; FIN without LEN consumes the rest of the packet.
+    (let hf (call buf_out (const u64 64)))
+    (let f0 (bytes.append_u8 hf (const u32 9)))
+    (let f1 (bytes.append_u8 hf (const u32 49)))
+    (let f2 (bytes.append_str hf (str.repeat "A" (const u64 20))))
+    (let sf (call b_take_string hf))
+    (let ff (call frame_parse sf (const u64 0) (str.len sf)))
+    (call
+      chk
+      "ngtcp2 stream frame fin no len"
+      (and
+        (get ff ok)
+        (and
+          (get ff fin)
+          (and (eq (get ff length) (const u64 20)) (eq (get ff next) (const u64 22))))))
+    (drop ff)
+    ;; ngtcp2 ACK frame vector with large values and one range.
+    (let ha (call buf_out (const u64 128)))
+    (call
+      frame_put_ack_header
+      ha
+      (const u64 3599207285646620664)
+      (const u64 99)
+      (const u64 1)
+      (const u64 3594686024844240872)
+      (const bool false)
+      (const u64 0)
+      (const u64 0)
+      (const u64 0))
+    (call frame_put_ack_range ha (const u64 5) (const u64 7))
+    (let sa (call b_take_string ha))
+    (let fa (call frame_parse sa (const u64 0) (str.len sa)))
+    (call
+      chk
+      "ngtcp2 ack frame large"
+      (and
+        (get fa ok)
+        (and
+          (eq (get fa largest_ack) (const u64 3599207285646620664))
+          (and
+            (eq (get fa ack_delay) (const u64 99))
+            (and
+              (eq (get fa range_count) (const u64 1))
+              (and (eq (get fa first_range) (const u64 3594686024844240872)) (eq (get fa next) (str.len sa))))))))
+    (drop fa)
+    ;; ACK validation: too many ranges and underflowing gap.
+    (let hm (call buf_out (const u64 64)))
+    (call frame_put_ack_header hm (const u64 0) (const u64 0) (const u64 65) (const u64 0) (const bool false) (const u64 0) (const u64 0) (const u64 0))
+    (let sm (call b_take_string hm))
+    (let fm (call frame_parse sm (const u64 0) (str.len sm)))
+    (call
+      chk
+      "ack too many ranges"
+      (and (not (get fm ok)) (eq (get fm err) (call err_too_many_ack_ranges))))
+    (drop fm)
+    (let uf (call hexs "02040001040001"))
+    (let fu (call frame_parse uf (const u64 0) (str.len uf)))
+    (call chk "ack gap underflow" (and (not (get fu ok)) (eq (get fu err) (call err_frame_encoding))))
+    (drop fu)
+    (return (const unit)))
+
   (fn
     main
     (params)
     (ret u32)
     (effects io alloc abort)
     (call t_varint)
+    (call t_rfc9000)
+    (call t_intervals)
     (call t_pn)
     (call t_frames_basic)
     (call t_frames_stream_ack)
