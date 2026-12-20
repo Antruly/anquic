@@ -15,6 +15,9 @@ reproducible baseline for this revision, not a hardware-independent guarantee.
 - ngtcp2 1.28.0-DEV static libraries (`libngtcp2.a`,
   `libngtcp2_crypto_ossl.a`) built in `http3-refs/ngtcp2/build-ng` with
   `-DENABLE_LIB_ONLY=ON`.
+- Peak RSS is recorded per process via `/usr/bin/time -f "MAXRSS_KB %M"`
+  (process peak includes OpenSSL; tests were executed in a sandbox with
+  `ulimit -v 2097152`).
 
 Binaries built by `make bench`:
 
@@ -82,7 +85,9 @@ first round **does not meet Step 1**:
   `initial_handshake` (0.86×).
 - Near parity: `hkdf_expand_label` (1.07×).
 
-Step 2 is not met except for the two interval/tracker heavy workloads.
+Step 2 is not met except for the two interval/tracker heavy workloads.  The
+valk comparison half of the targets cannot be measured in this workspace (no
+buildable valk runtime), so parity with valk is not claimed.
 
 ### Valk reference
 
