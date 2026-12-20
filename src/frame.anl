@@ -49,6 +49,7 @@
     (field ranges_off u64))
 
   (fn fi_err
+    (inline)
     (params (off u64) (end u64) (code u64))
     (ret frame_info)
     (effects)
@@ -70,6 +71,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_ok_basic
+    (inline)
     (params (ftype u64) (next u64) (ack bool))
     (ret frame_info)
     (effects)
@@ -91,6 +93,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_ack
+    (inline)
     (params (ecn bool) (next u64) (largest u64) (delay u64) (count u64)
             (first u64) (e0 u64) (e1 u64) (e2 u64) (roff u64))
     (ret frame_info)
@@ -114,6 +117,7 @@
       (field ranges_off roff))))
 
   (fn fi_stream
+    (inline)
     (params (ftype u64) (next u64) (sid u64) (offv u64) (lenv u64)
             (doff u64) (fin bool))
     (ret frame_info)
@@ -135,6 +139,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_crypto
+    (inline)
     (params (next u64) (offv u64) (lenv u64) (doff u64))
     (ret frame_info)
     (effects)
@@ -156,6 +161,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_reset
+    (inline)
     (params (next u64) (sid u64) (code u64) (fsize u64))
     (ret frame_info)
     (effects)
@@ -178,6 +184,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_stop
+    (inline)
     (params (next u64) (sid u64) (code u64))
     (ret frame_info)
     (effects)
@@ -200,6 +207,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_new_token
+    (inline)
     (params (next u64) (doff u64) (lenv u64))
     (ret frame_info)
     (effects)
@@ -221,6 +229,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_limit
+    (inline)
     (params (ftype u64) (next u64) (ack bool) (maxv u64))
     (ret frame_info)
     (effects)
@@ -242,6 +251,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_stream_limit
+    (inline)
     (params (ftype u64) (next u64) (ack bool) (sid u64) (maxv u64))
     (ret frame_info)
     (effects)
@@ -263,6 +273,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_ncid
+    (inline)
     (params (next u64) (seqv u64) (rpt u64) (coff u64) (clen u64) (rtoff u64))
     (ret frame_info)
     (effects)
@@ -284,6 +295,7 @@
       (field path_data_off (const u64 0)) (field ranges_off (const u64 0)))))
 
   (fn fi_path
+    (inline)
     (params (ftype u64) (next u64) (doff u64))
     (ret frame_info)
     (effects)
@@ -305,6 +317,7 @@
       (field ranges_off (const u64 0)))))
 
   (fn fi_close
+    (inline)
     (params (ftype u64) (next u64) (code u64) (ftfield u64) (roff u64) (rlen u64))
     (ret frame_info)
     (effects)
@@ -328,6 +341,7 @@
   ;; ---- parsers ----
 
   (fn parse_ack_frame
+    (inline)
     (params (s string) (off u64) (end u64) (ftype u64))
     (ret frame_info)
     (effects alloc)
@@ -397,6 +411,7 @@
     (return (call fi_ack isecn p largest delay count first e0 e1 e2 roff)))
 
   (fn parse_stream_frame
+    (inline)
     (params (s string) (off u64) (end u64) (ftype u64))
     (ret frame_info)
     (effects alloc)
@@ -434,6 +449,7 @@
     (return (call fi_stream ftype (add p3 lenv) sid offv lenv p3 finb)))
 
   (fn parse_crypto_frame
+    (inline)
     (params (s string) (off u64) (end u64))
     (ret frame_info)
     (effects alloc)
@@ -456,6 +472,7 @@
     (return (call fi_crypto (add p2 lenv) offv lenv p2)))
 
   (fn parse_reset_stream_frame
+    (inline)
     (params (s string) (off u64) (end u64))
     (ret frame_info)
     (effects alloc)
@@ -469,6 +486,7 @@
     (return (call fi_reset (get v3 next) (get v1 val) (get v2 val) (get v3 val))))
 
   (fn parse_stop_sending_frame
+    (inline)
     (params (s string) (off u64) (end u64))
     (ret frame_info)
     (effects alloc)
@@ -480,6 +498,7 @@
     (return (call fi_stop (get v2 next) (get v1 val) (get v2 val))))
 
   (fn parse_new_token_frame
+    (inline)
     (params (s string) (off u64) (end u64))
     (ret frame_info)
     (effects alloc)
@@ -494,6 +513,7 @@
     (return (call fi_new_token (add p1 lenv) p1 lenv)))
 
   (fn parse_limit_frame
+    (inline)
     (params (s string) (off u64) (end u64) (ftype u64) (ack bool) (stream bool))
     (ret frame_info)
     (effects alloc)
@@ -509,6 +529,7 @@
     (return (call fi_limit ftype (get v1 next) ack (get v1 val))))
 
   (fn parse_max_streams_frame
+    (inline)
     (params (s string) (off u64) (end u64) (ftype u64))
     (ret frame_info)
     (effects alloc)
@@ -522,6 +543,7 @@
     (return (call fi_limit ftype (get v1 next) (const bool true) lim)))
 
   (fn parse_streams_blocked_frame
+    (inline)
     (params (s string) (off u64) (end u64) (ftype u64))
     (ret frame_info)
     (effects alloc)
@@ -535,6 +557,7 @@
     (return (call fi_limit ftype (get v1 next) (const bool false) lim)))
 
   (fn parse_ncid_frame
+    (inline)
     (params (s string) (off u64) (end u64))
     (ret frame_info)
     (effects alloc)
@@ -561,6 +584,7 @@
     (return (call fi_ncid (add rtoff (const u64 16)) seqv rpt coff clen rtoff)))
 
   (fn parse_path_frame
+    (inline)
     (params (s string) (off u64) (end u64) (ftype u64))
     (ret frame_info)
     (effects alloc)
@@ -570,6 +594,7 @@
     (return (call fi_path ftype (add off (const u64 8)) off)))
 
   (fn parse_close_frame
+    (inline)
     (params (s string) (off u64) (end u64) (ftype u64))
     (ret frame_info)
     (effects alloc)
@@ -597,6 +622,7 @@
     (return (call fi_close ftype (add p3 rlen) code ftfield p3 rlen)))
 
   (fn frame_parse
+    (inline)
     (params (s string) (off u64) (end u64))
     (ret frame_info)
     (effects alloc)
@@ -620,6 +646,9 @@
     (if (eq ftype (const u64 1))
       (do (return (call fi_ok_basic ftype after (const bool true))))
       (do))
+    (if (and (ge ftype (const u64 8)) (le ftype (const u64 15)))
+      (do (return (call parse_stream_frame s after end ftype)))
+      (do))
     (if (or (eq ftype (const u64 2)) (eq ftype (const u64 3)))
       (do (return (call parse_ack_frame s after end ftype)))
       (do))
@@ -634,9 +663,6 @@
       (do))
     (if (eq ftype (const u64 7))
       (do (return (call parse_new_token_frame s after end)))
-      (do))
-    (if (and (ge ftype (const u64 8)) (le ftype (const u64 15)))
-      (do (return (call parse_stream_frame s after end ftype)))
       (do))
     (if (eq ftype (const u64 16))
       (do (return (call parse_limit_frame s after end ftype (const bool true) (const bool false))))

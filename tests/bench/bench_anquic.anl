@@ -184,7 +184,7 @@
         (set sink (add sink cnt))
         (set it (add it (const u64 1)))))
     (let total (sub (call bench_now) t0))
-    (call report "frame_parse_stream" total (mul (add iters warm) (const u64 14)))
+    (call report "frame_parse_stream" total (mul iters (const u64 14)))
     (return (const unit)))
 
   ;; ---- initial_handshake ----
