@@ -355,6 +355,96 @@
       (effects alloc)
       (unwind none))
 
+    (fn buf_append
+      (symbol "anquic_buf_append")
+      (params (dst c-int64) (src c-int64) (src_off c-int64) (n c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn fast_init
+      (symbol "anquic_fast_init")
+      (params
+        (cipher c-int64) (key_h c-int64) (key_off c-int64) (kind c-int32)
+        (is_tx c-int32) (iv_h c-int64) (iv_off c-int64)
+        (hp_h c-int64) (hp_off c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn fast_rekey
+      (symbol "anquic_fast_rekey")
+      (params
+        (cipher c-int64) (key_h c-int64) (key_off c-int64)
+        (iv_h c-int64) (iv_off c-int64) (kind c-int32))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn fast_free
+      (symbol "anquic_fast_free")
+      (params (cipher c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn aead_seal
+      (symbol "anquic_aead_seal")
+      (params
+        (cipher c-int64) (pn c-int64) (pkt c-int64)
+        (base c-int64) (aad_len c-int64) (pt_off c-int64) (pt_len c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn aead_open
+      (symbol "anquic_aead_open")
+      (params
+        (cipher c-int64) (pn c-int64) (pkt c-int64)
+        (base c-int64) (aad_len c-int64) (ct_off c-int64) (ct_len c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn open_packet
+      (symbol "anquic_open_packet")
+      (params
+        (cipher c-int64) (pkt c-int64) (start c-int64) (pn_off c-int64)
+        (end_off c-int64) (is_long c-int32) (largest c-int64)
+        (has_largest c-int32))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn seal_packet
+      (symbol "anquic_seal_packet")
+      (params
+        (cipher c-int64) (pn c-int64) (pkt c-int64)
+        (aad_len c-int64) (payload_h c-int64)
+        (payload_off c-int64) (pt_len c-int64) (pn_meta c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn hp_unprotect
+      (symbol "anquic_hp_unprotect")
+      (params
+        (cipher c-int64) (pkt c-int64) (start c-int64)
+        (pn_off c-int64) (end_off c-int64) (is_long c-int32))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn hp_protect
+      (symbol "anquic_hp_protect")
+      (params
+        (cipher c-int64) (pkt c-int64) (start c-int64)
+        (pn_off c-int64) (pn_len c-int64) (is_long c-int32) (total c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn hmac_out
+      (symbol "anquic_hmac_out")
+      (params
+        (md384 c-int32)
+        (key_h c-int64) (key_off c-int64) (key_len c-int64)
+        (data_h c-int64) (data_off c-int64) (data_len c-int64)
+        (out_h c-int64) (out_off c-int64) (out_len c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+
     (fn tls_client_method
       (symbol "TLS_client_method")
       (params)

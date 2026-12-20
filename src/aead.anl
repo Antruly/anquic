@@ -38,6 +38,7 @@
   (fn o_sec_len (params) (ret u64) (effects) (return (const u64 64)))
   (fn o_secret (params) (ret u64) (effects) (return (const u64 72)))
   (fn o_nonce (params) (ret u64) (effects) (return (const u64 128)))
+  (fn o_fast (params) (ret u64) (effects) (return (const u64 248)))
   (fn o_outl (params) (ret u64) (effects) (return (const u64 144)))
   (fn o_zero (params) (ret u64) (effects) (return (const u64 160)))
   (fn o_hpout (params) (ret u64) (effects) (return (const u64 176)))
@@ -106,6 +107,20 @@
 
   ;; ---- HMAC / HKDF (all cryptography via OpenSSL libcrypto) ----
 
+  (fn hmac_out_len
+    (params (md384 bool)
+            (key_h i64) (key_off u64) (key_len u64)
+            (data_h i64) (data_off u64) (data_len u64)
+            (out_h i64) (out_off u64) (out_len u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl hmac_out
+      (select md384 (const i32 1) (const i32 0))
+      key_h (cast wrap i64 key_off) (cast wrap i64 key_len)
+      data_h (cast wrap i64 data_off) (cast wrap i64 data_len)
+      out_h (cast wrap i64 out_off) (cast wrap i64 out_len))))
+    (return (ne r (const i32 0))))
+
   (fn hmac_into
     (params (md384 bool)
             (key_h i64) (key_off u64) (key_len u64)
@@ -113,20 +128,8 @@
             (out_h i64) (out_off u64))
     (ret bool)
     (effects io alloc)
-    (let scratch (call buf_new (const u64 8)))
-    (let md (call md_is_384 md384))
-    (let pk (call b_ptr_at key_h key_off))
-    (let pd (call b_ptr_at data_h data_off))
-    (let po (call b_ptr_at out_h out_off))
-    (let pm (call b_ptr_at scratch (const u64 0)))
-    (let res (unsafe (call.extern anquicossl hmac md pk (cast wrap i32 key_len) pd (cast wrap u64 data_len) po pm)))
-    (let ri (unsafe (call.extern anquicossl ptr_to_i64 res)))
-    (let ml (call b_get_u32 scratch (const u64 0)))
-    (bytes.free scratch)
-    (if (eq ri (const i64 0))
-      (do (return (const bool false)))
-      (do))
-    (return (gt ml (const u32 0))))
+    (let hl (select md384 (const u64 48) (const u64 32)))
+    (return (call hmac_out_len md384 key_h key_off key_len data_h data_off data_len out_h out_off hl)))
 
   (fn hkdf_extract
     (params (md384 bool)
@@ -160,18 +163,9 @@
     (let a6 (bytes.append_u8 info (const u32 0)))
     (let a7 (bytes.append_u8 info (const u32 1)))
     (let il (bytes.len info))
-    (let dig (call buf_new (const u64 48)))
-    (let ok (call hmac_into md384 secret_h secret_off secret_len info (const u64 0) il dig (const u64 0)))
+    (let ok (call hmac_out_len md384 secret_h secret_off secret_len info (const u64 0) il out_h out_off out_len))
     (bytes.free info)
-    (if (not ok)
-      (do
-        (bytes.free dig)
-        (return (const bool false)))
-      (do))
-    (let dp (call b_ptr_at dig (const u64 0)))
-    (let cp (call b_write_ptr out_h out_off dp out_len))
-    (bytes.free dig)
-    (return cp))
+    (return ok))
 
   (fn hkdf_expand_label_str
     (params (secret string) (label string) (out_len u64) (md384 bool))
@@ -224,6 +218,8 @@
         (bytes.free h)
         (return (const unit)))
       (do))
+    (let ff (unsafe (call.extern anquicossl fast_free h)))
+    (let zf (call b_set_i64 h (call o_fast) (const i64 0)))
     (let ap (call b_get_i64 h (call o_aead)))
     (if (ne ap (const i64 0))
       (do
@@ -345,7 +341,12 @@
     (let s5 (call b_set_u64 h (call o_owns_hp) (const u64 1)))
     (let ivp (call b_ptr_at iv_h iv_off))
     (let s6 (call b_write_ptr h (call o_iv) ivp (const u64 12)))
-    (return (and s0 (and s1 (and s2 (and s3 (and s4 (and s5 s6))))))))
+    (let zf (call b_set_i64 h (call o_fast) (const i64 0)))
+    (let fi (unsafe (call.extern anquicossl fast_init
+      h key_h (cast wrap i64 key_off) (cast wrap i32 kind)
+      (select is_tx (const i32 1) (const i32 0))
+      iv_h (cast wrap i64 iv_off) hp_h (cast wrap i64 hp_off))))
+    (return (and (ne fi (const i32 0)) (and s0 (and s1 (and s2 (and s3 (and s4 (and s5 s6)))))))))
 
   (fn cipher_init_from_secret
     (params (h i64) (kind u64) (is_tx bool)
@@ -449,99 +450,86 @@
 
   ;; Encrypts pt_len plaintext bytes at (base+pt_off) in place and appends the
   ;; 16-byte tag at (base+pt_off+pt_len).  AAD is (base .. base+aad_len).
+  ;; The sealed length (including the tag) becomes the buffer length.
   (fn cipher_seal_payload
+    (inline)
     (params (h i64) (pn u64) (pkt_h i64) (base u64) (aad_len u64) (pt_off u64) (pt_len u64))
     (ret bool)
     (effects io alloc)
-    (if (not (call cipher_is_ready h))
-      (do (return (const bool false)))
-      (do))
-    (call cipher_make_nonce h pn)
-    (let ap (unsafe (call.extern anquicossl i64_to_ptr (call b_get_i64 h (call o_aead)))))
-    (let nullp (unsafe (call.extern anquicossl null_ptr)))
-    (let np (call b_ptr_at h (call o_nonce)))
-    (let r0 (unsafe (call.extern anquicossl evp_encrypt_init_ex ap nullp nullp nullp np)))
-    (if (le r0 (const i32 0))
-      (do (return (const bool false)))
-      (do))
-    (let sl (call b_set_u32 h (call o_outl) (const u32 0)))
-    (let op (call b_ptr_at h (call o_outl)))
-    (let hp_base (call b_ptr_at pkt_h base))
-    (let nullu (unsafe (call.extern anquicossl i64_to_ptr (const i64 0))))
-    (let r1 (unsafe (call.extern anquicossl evp_encrypt_update ap nullu op hp_base (cast wrap i32 aad_len))))
-    (if (le r1 (const i32 0))
-      (do (return (const bool false)))
-      (do))
-    (let ptp (call b_ptr_at pkt_h (add base pt_off)))
-    (let ct_len (call b_set_u32 h (call o_outl) (const u32 0)))
-    (let r2 (if (gt pt_len (const u64 0))
-      (unsafe (call.extern anquicossl evp_encrypt_update ap ptp op ptp (cast wrap i32 pt_len)))
-      (const i32 1)))
-    (if (le r2 (const i32 0))
-      (do (return (const bool false)))
-      (do))
-    (let c_len (cast wrap u64 (call b_get_u32 h (call o_outl))))
-    (let tagp (call b_ptr_at pkt_h (add (add base pt_off) c_len)))
-    (let r3 (unsafe (call.extern anquicossl evp_encrypt_final_ex ap tagp op)))
-    (if (le r3 (const i32 0))
-      (do (return (const bool false)))
-      (do))
-    (let f_len (cast wrap u64 (call b_get_u32 h (call o_outl))))
-    (let tagp2 (call b_ptr_at pkt_h (add (add (add base pt_off) c_len) f_len)))
-    (let r4 (unsafe (call.extern anquicossl evp_cipher_ctx_ctrl ap (call evp_ctrl_aead_get_tag) (const i32 16) tagp2)))
-    (return (gt r4 (const i32 0))))
+    (let r (unsafe (call.extern anquicossl aead_seal
+      h (cast wrap i64 pn) pkt_h
+      (cast wrap i64 base) (cast wrap i64 aad_len)
+      (cast wrap i64 pt_off) (cast wrap i64 pt_len))))
+    (return (ne r (const i32 0))))
 
   ;; Decrypts ct_len bytes (ciphertext + 16-byte tag) at (base+ct_off) in place.
   ;; Returns plaintext length or -1 on authentication failure.
   (fn cipher_open_payload
+    (inline)
     (params (h i64) (pn u64) (pkt_h i64) (base u64) (aad_len u64) (ct_off u64) (ct_len u64))
     (ret i64)
     (effects io alloc)
-    (if (not (call cipher_is_ready h))
-      (do (return (const i64 -1)))
-      (do))
-    (if (lt ct_len (const u64 16))
-      (do (return (const i64 -1)))
-      (do))
-    (let clen (sub ct_len (const u64 16)))
-    (call cipher_make_nonce h pn)
-    (let ap (unsafe (call.extern anquicossl i64_to_ptr (call b_get_i64 h (call o_aead)))))
-    (let nullp (unsafe (call.extern anquicossl null_ptr)))
-    (let np (call b_ptr_at h (call o_nonce)))
-    (let r0 (unsafe (call.extern anquicossl evp_decrypt_init_ex ap nullp nullp nullp np)))
-    (if (le r0 (const i32 0))
-      (do (return (const i64 -1)))
-      (do))
-    (let op (call b_ptr_at h (call o_outl)))
-    (let zl (call b_set_u32 h (call o_outl) (const u32 0)))
-    (let hp_base (call b_ptr_at pkt_h base))
-    (let nullu (unsafe (call.extern anquicossl i64_to_ptr (const i64 0))))
-    (let r1 (unsafe (call.extern anquicossl evp_decrypt_update ap nullu op hp_base (cast wrap i32 aad_len))))
-    (if (le r1 (const i32 0))
-      (do (return (const i64 -1)))
-      (do))
-    (let ctp (call b_ptr_at pkt_h (add base ct_off)))
-    (let r2 (const i32 1))
-    (if (gt clen (const u64 0))
-      (do
-        (set r2 (unsafe (call.extern anquicossl evp_decrypt_update ap ctp op ctp (cast wrap i32 clen)))))
-      (do))
-    (if (le r2 (const i32 0))
-      (do (return (const i64 -1)))
-      (do))
-    (let tagp (call b_ptr_at pkt_h (add (add base ct_off) clen)))
-    (let r3 (unsafe (call.extern anquicossl evp_cipher_ctx_ctrl ap (call evp_ctrl_aead_set_tag) (const i32 16) tagp)))
-    (if (le r3 (const i32 0))
-      (do (return (const i64 -1)))
-      (do))
-    (let outp (call b_ptr_at pkt_h (add base ct_off)))
-    ;; OpenSSL requires a writable final buffer; use scratch tag_tmp area.
-    (let finp (call b_ptr_at h (const u64 192)))
-    (let r4 (unsafe (call.extern anquicossl evp_decrypt_final_ex ap finp op)))
-    (if (le r4 (const i32 0))
-      (do (return (const i64 -1)))
-      (do))
-    (return (cast wrap i64 clen)))
+    (return (unsafe (call.extern anquicossl aead_open
+      h (cast wrap i64 pn) pkt_h
+      (cast wrap i64 base) (cast wrap i64 aad_len)
+      (cast wrap i64 ct_off) (cast wrap i64 ct_len)))))
+
+  ;; Copies the payload, seals it, and applies header protection in one call.
+  (fn cipher_seal_packet
+    (inline)
+    (params (h i64) (pn u64) (pkt_h i64) (aad_len u64)
+            (payload_h i64) (payload_off u64) (pt_len u64)
+            (pn_len u64) (long bool))
+    (ret bool)
+    (effects io alloc)
+    (let meta (bor pn_len (select long (const u64 256) (const u64 0))))
+    (let r (unsafe (call.extern anquicossl seal_packet
+      h (cast wrap i64 pn) pkt_h
+      (cast wrap i64 aad_len)
+      payload_h (cast wrap i64 payload_off) (cast wrap i64 pt_len)
+      (cast wrap i64 meta))))
+    (return (ne r (const i32 0))))
+
+  ;; Removes header protection, recovers the packet number, and opens the
+  ;; payload in one shim call.  The result words are written to the cipher
+  ;; handle scratch area (offsets 256 and 264) for core bytes.load_u64_le.
+  (fn cipher_open_packet
+    (inline)
+    (params (h i64) (pkt_h i64) (start u64) (pn_off u64) (end_off u64)
+            (long bool) (largest_pn u64) (has_largest bool))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl open_packet
+      h pkt_h
+      (cast wrap i64 start) (cast wrap i64 pn_off) (cast wrap i64 end_off)
+      (select long (const i32 1) (const i32 0))
+      (cast wrap i64 largest_pn) (select has_largest (const i32 1) (const i32 0)))))
+    (return (ne r (const i32 0))))
+
+  ;; Removes header protection in place and returns the packed result:
+  ;; bits 0..31 truncated PN, 32..39 first byte, 40..42 PN length; -1 on error.
+  (fn cipher_hp_unprotect
+    (inline)
+    (params (h i64) (pkt_h i64) (start u64) (pn_off u64) (end_off u64) (long bool))
+    (ret i64)
+    (effects io alloc)
+    (return (unsafe (call.extern anquicossl hp_unprotect
+      h pkt_h
+      (cast wrap i64 start) (cast wrap i64 pn_off) (cast wrap i64 end_off)
+      (select long (const i32 1) (const i32 0))))))
+
+  ;; Applies header protection in place to the first byte and PN bytes.
+  (fn cipher_hp_protect
+    (inline)
+    (params (h i64) (pkt_h i64) (start u64) (pn_off u64) (pn_len u64)
+            (long bool) (total u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl hp_protect
+      h pkt_h
+      (cast wrap i64 start) (cast wrap i64 pn_off) (cast wrap i64 pn_len)
+      (select long (const i32 1) (const i32 0)) (cast wrap i64 total))))
+    (return (ne r (const i32 0))))
 
   ;; ---- header protection mask ----
 
@@ -633,10 +621,11 @@
     (let s0 (call b_set_i64 h (call o_aead) aptr))
     (let s1 (call b_write_ptr h (call o_iv) (call b_ptr_at ivh (const u64 0)) (const u64 12)))
     (let s2 (call b_write_ptr h (call o_secret) (call b_ptr_at next_sec (const u64 0)) sl))
+    (let frk (unsafe (call.extern anquicossl fast_rekey h keyh (const i64 0) ivh (const i64 0) (cast wrap i32 kind))))
     (bytes.free next_sec)
     (bytes.free keyh)
     (bytes.free ivh)
-    (return (and s0 (and s1 s2))))
+    (return (and (ne frk (const i32 0)) (and s0 (and s1 s2)))))
 
   ;; ---- Retry integrity tag (RFC 9001 5.8) ----
 

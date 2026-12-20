@@ -10,12 +10,14 @@
   ;; ---- string byte readers ----
 
   (fn rd_u8
+    (inline)
     (params (s string) (off u64))
     (ret u8)
     (effects)
     (return (str.byte_at s off)))
 
   (fn rd_u16_be
+    (inline)
     (params (s string) (off u64))
     (ret u64)
     (effects)
@@ -24,6 +26,7 @@
     (return (bor (shl a (const u64 8)) b)))
 
   (fn rd_u24_be
+    (inline)
     (params (s string) (off u64))
     (ret u64)
     (effects)
@@ -34,6 +37,7 @@
                  (bor (shl b (const u64 8)) c))))
 
   (fn rd_u32_be
+    (inline)
     (params (s string) (off u64))
     (ret u64)
     (effects)
@@ -46,6 +50,7 @@
                       (bor (shl c (const u64 8)) d)))))
 
   (fn rd_u64_be
+    (inline)
     (params (s string) (off u64))
     (ret u64)
     (effects)
@@ -56,6 +61,7 @@
   ;; ---- QUIC variable-length integers ----
 
   (fn varint_len
+    (inline)
     (params (v u64))
     (ret u64)
     (effects)
@@ -65,6 +71,7 @@
     (return (const u64 8)))
 
   (fn varint_get
+    (inline)
     (params (s string) (off u64) (end u64))
     (ret varint)
     (effects)
@@ -365,17 +372,20 @@
     (return (and okr (and (ne w (const i32 0)) (ne sl (const i32 0))))))
 
   (fn b_append_bytes
+    (inline)
     (params (dst i64) (src i64) (src_off u64) (n u64))
     (ret bool)
-    (effects io alloc)
+    (effects alloc)
+    (let r (unsafe (call.extern anquicossl buf_append
+      dst src (cast wrap i64 src_off) (cast wrap i64 n))))
+    (if (ne r (const i32 0)) (do (return (const bool true))) (do))
     (let cur (bytes.len dst))
     (let need (add cur n))
     (let okr (bytes.reserve dst need))
     (if (not okr) (do (return (const bool false))) (do))
-    (let p (unsafe (call.extern anquicossl buf_ptr src (cast wrap i64 src_off))))
-    (let w (unsafe (call.extern anquicossl buf_write dst (cast wrap i64 cur) p (cast wrap i64 n))))
-    (let sl (unsafe (call.extern anquicossl buf_set_len dst (cast wrap i64 need))))
-    (return (and (ne w (const i32 0)) (ne sl (const i32 0)))))
+    (let r2 (unsafe (call.extern anquicossl buf_append
+      dst src (cast wrap i64 src_off) (cast wrap i64 n))))
+    (return (ne r2 (const i32 0))))
 
   (fn b_compact
     (params (h i64) (off u64))
@@ -394,12 +404,14 @@
   ;; ---- misc numeric helpers ----
 
   (fn min_u64
+    (inline)
     (params (a u64) (b u64))
     (ret u64)
     (effects)
     (return (select (lt a b) a b)))
 
   (fn max_u64
+    (inline)
     (params (a u64) (b u64))
     (ret u64)
     (effects)
