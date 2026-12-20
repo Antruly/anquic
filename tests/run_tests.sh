@@ -4,6 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# Bound memory for test binaries in constrained sandboxes.
+ulimit -v 2097152 2>/dev/null || true
+
 run() {
   echo "== $*"
   timeout 180 "$@"

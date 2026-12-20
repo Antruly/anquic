@@ -1,5 +1,5 @@
 {
-  "anlang.format.command": "/home/zwy/projects/anhttp1-refs/toolchain/anlangc",
-  "anlang.includeDirs": ["/home/zwy/projects/anhttp1-refs/toolchain/std"],
+  "anlang.format.command": "/home/zwy/projects/http3-refs/toolchain/anlangc",
+  "anlang.includeDirs": ["/home/zwy/projects/http3-refs/toolchain/std"],
   "anlang.project.entry": "src/main.anl"
 }

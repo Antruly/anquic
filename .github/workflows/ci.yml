@@ -1,30 +1,17 @@
 name: CI
 
-# Lanes are split by what a change can break:
-#
-#   - docs checks required repository files and relative Markdown links.
-#   - build-test builds the AnLang compiler from Antruly/AnLangCode (with its
-#     anlang submodule), then checks, builds and runs the anhttp1 logic, vector,
-#     differential and split suites. Optional verilith/llhttp references are
-#     skipped when unavailable.
-#   - llhttp-diff fetches llhttp 9.5.0 and runs the strict-mode oracle
-#     differential when the llhttp sources are present; otherwise it prints a
-#     skip and still succeeds (no network reference is vendored).
-
 on:
   push:
     branches: [master, main]
   pull_request:
     branches: [master, main, "release/*"]
-  schedule:
-    - cron: "43 2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'schedule' && 'nightly' || 'feedback' }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -35,7 +22,7 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Verify required repository files and links
+      - name: Verify required repository files and Markdown links
         run: |
           python3 - <<'PY'
           import re, sys
@@ -44,7 +31,9 @@ jobs:
           for name in ["LICENSE", "README.md", "README.zh-CN.md", "CONTRIBUTING.md",
                        "SECURITY.md", "CODE_OF_CONDUCT.md", "GOVERNANCE.md",
                        "DISCLAIMER.md", "AGENTS.md", "THIRD_PARTY_NOTICES.md",
-                       "CHANGELOG.md", "docs/COMPLIANCE.md", "docs/BENCHMARKS.md"]:
+                       "CHANGELOG.md", "docs/COMPLIANCE.md", "docs/BENCHMARKS.md",
+                       "tests/run_tests.sh", "tests/bench/run_bench.sh",
+                       "tests/bench/bench_anquic.anl", "tests/bench/bench_ngtcp2.c"]:
               assert (root / name).is_file() and (root / name).stat().st_size > 0, f"missing {name}"
           for md in list(root.glob("*.md")) + list((root / "docs").glob("*.md")):
               text = md.read_text()
@@ -61,14 +50,14 @@ jobs:
   build-test:
     name: Build and functional tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CC: clang
     steps:
-      - name: Check out anhttp1
+      - name: Check out anquic
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: anhttp1-src
+          path: anquic-src
       - name: Check out the AnLang compiler with its standard library
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,74 +68,46 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            clang build-essential binutils python3 zlib1g-dev libssl-dev
-      - name: Build anlangc
+            clang build-essential cmake ninja-build perl python3 pkg-config libssl-dev zlib1g-dev
+      - name: Build AnLang compiler
         run: make -C compiler -j2 CC=clang
-      - name: Check and build anhttp1
+      - name: Build OpenSSL 3.5
         run: |
-          make -C anhttp1-src -j2 CC=clang \
-            ANLANGC="$GITHUB_WORKSPACE/compiler/build/anlangc" \
-            ANLANG_STD="$GITHUB_WORKSPACE/compiler/anlang/lib/std" \
-            check build
-      - name: Logic and vector tests
-        run: |
-          cd anhttp1-src
-          ./build/logic_test
-          python3 tests/vectors_test.py
-      - name: Differential and split suites (optional references skip if absent)
-        run: |
-          cd anhttp1-src
-          python3 tests/diff_test.py
-          python3 tests/split_test.py
-          if [ -x build/llhttp_oracle ]; then python3 tests/llhttp_diff.py; else echo "llhttp_diff: skipped (oracle unavailable)"; fi
-
-  llhttp-diff:
-    name: llhttp 9.5.0 strict-mode differential
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CC: clang
-    steps:
-      - name: Check out anhttp1
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: anhttp1-src
-      - name: Check out the AnLang compiler with its standard library
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Antruly/AnLangCode
-          path: compiler
-          submodules: recursive
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            clang build-essential binutils python3 git zlib1g-dev libssl-dev
-      - name: Build anlangc and anhttp1
-        run: |
-          make -C compiler -j2 CC=clang
-          make -C anhttp1-src -j2 CC=clang \
-            ANLANGC="$GITHUB_WORKSPACE/compiler/build/anlangc" \
-            ANLANG_STD="$GITHUB_WORKSPACE/compiler/anlang/lib/std" \
-            check build
-      - name: Fetch llhttp 9.5.0 and run the oracle differential
-        run: |
-          if git clone --depth 1 --branch v9.5.0 https://github.com/nodejs/llhttp.git llhttp 2>/dev/null || \
-             git clone --depth 1 https://github.com/nodejs/llhttp.git llhttp 2>/dev/null; then
-            if [ -f llhttp/src/llhttp.c ]; then
-              LLHTTP_DIR="$PWD/llhttp"
-            elif [ -f llhttp/gen/src/llhttp.c ]; then
-              LLHTTP_DIR="$PWD/llhttp/gen"
-            else
-              LLHTTP_DIR="$PWD/llhttp"
-            fi
-            make -C anhttp1-src llhttp-oracle LLHTTP_DIR="$LLHTTP_DIR"
-            if [ -x anhttp1-src/build/llhttp_oracle ]; then
-              cd anhttp1-src
-              python3 tests/llhttp_diff.py
-            else
-              echo "llhttp-diff: skipped (llhttp sources or oracle unavailable)"
-            fi
-          else
-            echo "llhttp-diff: skipped (could not fetch llhttp)"
+          if [ ! -f "$GITHUB_WORKSPACE/openssl35/lib64/libssl.so.3" ]; then
+            git clone --depth 1 --branch openssl-3.5.9 https://github.com/openssl/openssl.git openssl-src
+            cd openssl-src
+            ./Configure --prefix="$GITHUB_WORKSPACE/openssl35" --libdir=lib64 \
+              linux-x86_64 no-tests no-docs
+            make -j2
+            make install_sw
           fi
+      - name: Try to build ngtcp2 differential oracle (optional)
+        run: |
+          if git clone --depth 1 https://github.com/ngtcp2/ngtcp2.git ngtcp2-src; then
+            cmake -S ngtcp2-src -B ngtcp2-src/build-ng -G Ninja \
+              -DENABLE_LIB_ONLY=ON \
+              -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/openssl35" || exit 0
+            cmake --build ngtcp2-src/build-ng -j2 || exit 0
+          else
+            echo "ngtcp2: skipped (clone unavailable)"
+          fi
+      - name: Check, build and test anquic
+        run: |
+          cd anquic-src
+          make -j2 CC=clang \
+            ANLANGC="$GITHUB_WORKSPACE/compiler/build/anlangc" \
+            ANLANG_STD="$GITHUB_WORKSPACE/compiler/anlang/lib/std" \
+            OPENSSL_DIR="$GITHUB_WORKSPACE/openssl35" \
+            NGTCP2_DIR="$GITHUB_WORKSPACE/ngtcp2-src" \
+            NGTCP2_BUILD="$GITHUB_WORKSPACE/ngtcp2-src/build-ng" \
+            check build
+          if [ -f "$GITHUB_WORKSPACE/ngtcp2-src/build-ng/lib/libngtcp2.a" ]; then
+            make CC=clang \
+              ANLANGC="$GITHUB_WORKSPACE/compiler/build/anlangc" \
+              ANLANG_STD="$GITHUB_WORKSPACE/compiler/anlang/lib/std" \
+              OPENSSL_DIR="$GITHUB_WORKSPACE/openssl35" \
+              NGTCP2_DIR="$GITHUB_WORKSPACE/ngtcp2-src" \
+              NGTCP2_BUILD="$GITHUB_WORKSPACE/ngtcp2-src/build-ng" \
+              oracle || true
+          fi
+          ./tests/run_tests.sh

@@ -7,7 +7,7 @@ ANLANG_INCLUDE_PATH := $(ANLANG_STD)
 export ANLANG_INCLUDE_PATH
 
 CLANG ?= clang
-CC ?= clang
+CC = $(CLANG)
 BUILD := build
 ABI := ffi/x86_64-linux.uvabi
 UVB := ffi/anquic_ossl.uvb
@@ -19,10 +19,10 @@ BASELINE_FLAGS := -O3
 OSSL_INC := -I$(OPENSSL_DIR)/include
 OSSL_LIBDIRS := -L$(OPENSSL_DIR)/lib64 -L$(OPENSSL_DIR)/lib -Wl,-rpath,$(OPENSSL_DIR)/lib64 -Wl,-rpath,$(OPENSSL_DIR)/lib
 OSSL_LIBS := -lssl -lcrypto -ldl -lm
-NGTCP2_INC := -I$(NGTCP2_DIR)/lib -I$(NGTCP2_DIR)/lib/includes -I$(NGTCP2_DIR)/crypto/includes -I$(NGTCP2_BUILD) -I$(NGTCP2_BUILD)/lib/includes
+NGTCP2_INC := -I$(NGTCP2_DIR)/lib -I$(NGTCP2_DIR)/lib/includes -I$(NGTCP2_DIR)/crypto -I$(NGTCP2_DIR)/crypto/includes -I$(NGTCP2_BUILD) -I$(NGTCP2_BUILD)/lib/includes
 NGTCP2_LIBS := $(NGTCP2_BUILD)/lib/libngtcp2.a $(NGTCP2_BUILD)/crypto/ossl/libngtcp2_crypto_ossl.a
 
-.PHONY: all prepare check build build-baseline test diff-test split-test fuzz-test oracle bench clean
+.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench clean
 
 all: build
 
@@ -51,9 +51,7 @@ check: $(SRCS) $(TEST_ANL)
 
 build: prepare $(BUILD)/anquic $(BUILD)/vectors_test $(BUILD)/logic_test $(BUILD)/conn_test $(BUILD)/split_test $(BUILD)/fuzz_test $(BUILD)/oracle_tool
 
-build-baseline: prepare
-	$(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) tests/bench/bench_anquic.anl $(BUILD)/bench_anquic_baseline.ll
-	$(CLANG) $(BASELINE_FLAGS) $(BUILD)/bench_anquic_baseline.ll $(BRIDGE) $(OSSL_INC) $(OSSL_LIBDIRS) $(OSSL_LIBS) -o $(BUILD)/bench_anquic_baseline
+build-baseline: prepare $(BUILD)/bench_anquic_baseline
 
 $(BUILD)/anquic: src/main.anl $(SRCS) | prepare
 	$(call build_anl,src/main.anl,$@,$(NATIVE_FLAGS))
@@ -82,13 +80,21 @@ $(BUILD)/oracle: tests/diff/oracle.c | prepare
 $(BUILD)/oracle_session: tests/diff/oracle_session.c | prepare
 	$(CC) -O2 $(NGTCP2_INC) $(OSSL_INC) tests/diff/oracle_session.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@
 
-oracle: $(BUILD)/oracle $(BUILD)/oracle_session
+oracle: | prepare
+	@if [ -f $(NGTCP2_BUILD)/lib/libngtcp2.a ] && [ -f $(NGTCP2_BUILD)/crypto/ossl/libngtcp2_crypto_ossl.a ]; then \
+	  $(MAKE) $(BUILD)/oracle $(BUILD)/oracle_session; \
+	else \
+	  echo "oracle: skipped (ngtcp2 static build not found at $(NGTCP2_BUILD))"; \
+	fi
 
 test: build oracle
 	./tests/run_tests.sh
 
 diff-test: build oracle
 	python3 tests/diff_test.py
+
+session-test: build oracle
+	python3 tests/session_diff.py
 
 split-test: build
 	./$(BUILD)/split_test
@@ -99,13 +105,17 @@ fuzz-test: build
 $(BUILD)/bench_anquic: tests/bench/bench_anquic.anl $(SRCS) | prepare
 	$(call build_anl,tests/bench/bench_anquic.anl,$@,$(NATIVE_FLAGS))
 
+$(BUILD)/bench_anquic_baseline: tests/bench/bench_anquic.anl $(SRCS) | prepare
+	$(ANLANGC) --cpu baseline ffi-emit-llvm $(ABI) $(UVB) tests/bench/bench_anquic.anl $(BUILD)/bench_anquic_baseline.ll
+	$(CLANG) $(BASELINE_FLAGS) $(BUILD)/bench_anquic_baseline.ll $(BRIDGE) $(OSSL_INC) $(OSSL_LIBDIRS) $(OSSL_LIBS) -o $@
+
 $(BUILD)/bench_ngtcp2: tests/bench/bench_ngtcp2.c | prepare
 	$(CC) -O3 $(NGTCP2_INC) $(OSSL_INC) tests/bench/bench_ngtcp2.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@
 
 $(BUILD)/bench_ngtcp2_native: tests/bench/bench_ngtcp2.c | prepare
 	$(CC) -O3 -march=native $(NGTCP2_INC) $(OSSL_INC) tests/bench/bench_ngtcp2.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@
 
-bench: build-baseline $(BUILD)/bench_anquic $(BUILD)/bench_ngtcp2 $(BUILD)/bench_ngtcp2_native
+bench: $(BUILD)/bench_anquic $(BUILD)/bench_anquic_baseline $(BUILD)/bench_ngtcp2 $(BUILD)/bench_ngtcp2_native
 	./tests/bench/run_bench.sh
 
 clean:
