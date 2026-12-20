@@ -7,7 +7,7 @@
                          b_len b_set_len b_reserve b_append_u8 b_append_str b_ptr_at
                          b_zero b_get_u8 b_set_u8 b_get_u32 b_set_u32 b_get_u64 b_set_u64
                          b_get_i64 b_set_i64 b_as_string b_slice_to_string b_take_string
-                         b_write_ptr b_read_ptr b_append_ptr b_append_bytes
+                         b_write_ptr b_read_ptr b_append_ptr b_append_bytes b_copy_from
                          rd_u8 varint_len varint_get varint_put_buf varint_encode
                          div_floor_u64 min_u64 max_u64))
 
@@ -252,25 +252,26 @@
     (let z (call b_zero h (const u64 128) (const u64 128)))
     (return (const unit)))
 
+  (fn bswap64
+    (params (v u64))
+    (ret u64)
+    (effects)
+    (let r (const u64 0))
+    (let sh (const u64 0))
+    (while (lt sh (const u64 64))
+      (do
+        (set r (bor (shl r (const u64 8)) (band (shr v sh) (const u64 255))))
+        (set sh (add sh (const u64 8)))))
+    (return r))
+
   (fn cipher_make_nonce
     (params (h i64) (pn u64))
     (ret unit)
     (effects io alloc)
-    (let i (const u64 0))
-    (while (lt i (const u64 12))
-      (do
-        (let ivb (call b_get_u8 h (add (call o_iv) i)))
-        (let xb (call b_get_u8 h (add (call o_nonce) i)))
-        (let tmp (const u64 0))
-        (set tmp (cast wrap u64 ivb))
-        (if (ge i (const u64 4))
-          (do
-            (let sh (mul (sub (const u64 11) i) (const u64 8)))
-            (let pb (band (shr pn sh) (const u64 255)))
-            (set tmp (bxor tmp pb)))
-          (do))
-        (let ok (call b_set_u8 h (add (call o_nonce) i) (cast wrap u8 tmp)))
-        (set i (add i (const u64 1)))))
+    (let cp (call b_copy_from h (call o_nonce) h (call o_iv) (const u64 12)))
+    (let w (call b_get_u64 h (add (call o_iv) (const u64 4))))
+    (let msw (call bswap64 pn))
+    (let st (call b_set_u64 h (add (call o_nonce) (const u64 4)) (bxor w msw)))
     (return (const unit)))
 
   (fn cipher_init_raw_handles
