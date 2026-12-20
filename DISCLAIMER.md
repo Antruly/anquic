@@ -2,9 +2,9 @@
 
 ## Responsible use
 
-anhttp1 is an HTTP/1.1 message-head parser and chunked decoder library for
-lawful software development: building servers, proxies, gateways, test harnesses
-and protocol tooling you own or are authorised to work on.
+anquic is a sans-IO QUIC v1 protocol library (with OpenSSL 3.5 crypto/TLS)
+for lawful software development: building clients, servers, proxies, test
+harnesses and protocol tooling you own or are authorised to work on.
 
 The project does not support and will not help with:
 
@@ -12,18 +12,19 @@ The project does not support and will not help with:
   another system;
 - bypassing authentication, access controls, or transport security on systems
   you do not control;
-- using the parser to construct request-smuggling attacks against third-party
-  systems;
-- violating the licences of development references (llhttp, picohttpparser,
-  verilith-http) or other libraries you use.
+- using the library to attack, flood, or bypass transport security on systems
+  you do not control;
+- violating the licences of development references (ngtcp2, valk) or OpenSSL
+  and other libraries you use.
 
 ## User responsibility
 
-You decide what input you parse and what you do with the framing verdict.
-anhttp1 reports body framing (`Empty`, `Length`, `Chunked`, `Close`) and parses
-chunked bodies in a caller-owned buffer; it does not enforce application-level
-policy, connection limits, timeouts, or body size limits. Callers should bound
-inputs and treat the library output as one component of a complete HTTP
+You decide which datagrams you feed to the library and what you do with its
+outputs. anquic implements the QUIC v1 wire/frame/connection state machine and
+delegates TLS/cryptography to OpenSSL; it does not provide UDP/socket I/O,
+application protocol policy, certificate verification defaults for servers, or
+traffic-limiting policy. Callers should bound inputs, manage connection and
+resource limits, and treat library output as one component of a complete QUIC
 implementation.
 
 The project is pre-1.0. It is tested on Linux (`x86_64`) with the toolchains

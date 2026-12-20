@@ -1,0 +1,107 @@
+# Compliance and differential notes
+
+anquic implements the QUIC v1 wire and sans-IO connection layers for
+RFC 9000 (transport), RFC 9001 (TLS integration and packet protection) and
+RFC 9002 (loss recovery and congestion control).  TLS 1.3 and all cryptographic
+primitives are provided by OpenSSL 3.5 (`libssl`/`libcrypto`) through the
+FFI binding in `ffi/anquic_ossl.uvb` and the marshaling helper
+`ffi/anquic_bridge.c`; no cryptographic algorithm is implemented in AnLang.
+
+The functional reference used during development is ngtcp2 1.28.0 (with
+`libngtcp2_crypto_ossl` and OpenSSL 3.5.10).  ngtcp2 is not vendored in this
+repository; the differential oracles under `tests/diff/` link against a
+separately obtained build.
+
+## Test and vector coverage
+
+| Suite | File | Scope |
+| --- | --- | --- |
+| RFC 9001 Appendix A | `tests/vectors_test.anl` | A.1 Initial key schedule (HKDF-Extract + Expand-Label), A.2 client Initial packet byte-for-byte, A.3 server Initial packet byte-for-byte, A.4 Retry integrity tag, A.5 ChaCha20-Poly1305 short-header packet and key update.  Also AES-128-GCM and AES-256-GCM packet protection round-trips, tampered-tag rejection, header protection and RFC 9001 §6.1 key update for all three cipher suites. |
+| RFC 9000 / ngtcp2 vectors | `tests/logic_test.anl` | Appendix A.1 variable-length integer examples (`0x25`, `0x7bbd`, `0x9d7f3e7d`, `0xc2197c5eff14e88c`), Appendix A.3 packet-number decoding, ngtcp2 `ngtcp2_pkt_adjust_pkt_num` vectors, ngtcp2 STREAM/ACK frame boundaries and truncation rejection, ACK validation, transport parameter validation, interval range merging, stream reassembly. |
+| Valk QUIC test port | `tests/vectors_test.anl`, `tests/logic_test.anl`, `tests/conn_test.anl` | Variable-length integer boundaries/truncation, packet-number boundaries, all-cipher AEAD + header-protection round-trip and key update, transport-parameter encode/decode and rejection, connection ID issuance/retirement checks, Version Negotiation anti-amplification, stateless reset token detection, interval range merging and out-of-order stream reassembly. |
+| Frame / transport-parameter / header differential | `tests/diff_test.py` + `tests/diff/oracle.c` + `tests/oracle_tool.anl` | 440 frame cases, 314 transport-parameter cases and 500 packet-header cases compared against ngtcp2 internals. |
+| Connection-level differential | `tests/session_diff.py` + `tests/diff/oracle_session.c` | A full sans-IO ngtcp2 client/server TLS handshake with bidirectional STREAM exchange over the in-memory OpenSSL 3.5 QUIC TLS API, plus 132 synthetic 1-RTT frame packets encrypted under negotiated traffic secrets and compared by RFC 9000 transport error code. |
+| Split invariance | `tests/split_test.anl` | Client and server datagrams framed with a 4-byte length prefix and delivered in 1-, 7-, 13-, 64- and 1200-byte chunks, including full handshake, bidirectional stream data and FIN. |
+| Adversarial fuzz | `tests/fuzz_test.anl` | 2500 random/mutated datagrams plus an 80-round adversarial handshake sequence with truncated, mutated, duplicated and injected datagrams. |
+
+## Classified divergences
+
+Every difference from ngtcp2 observed by the differential suites is listed
+here.  Counts are from the deterministic seeded corpora (`0x9001` for
+`diff_test.py`, `0x9001ACE` for `session_diff.py`).
+
+### Frame / transport parameter / header differential (`tests/diff_test.py`)
+
+| Category | Count | anquic | ngtcp2 | Rationale / RFC |
+| --- | ---: | --- | --- | --- |
+| `frame_datagram_extension` | 1 | rejects 0x30/0x31 | decoder accepts | RFC 9221 DATAGRAM frames are not implemented; the frame type is rejected as unknown. |
+| `frame_max_streams_limit_deferred` | 1 | rejects `MAX_STREAMS > 2^60` at frame parse | decoder carries the value; connection layer rejects | RFC 9000 §19.11 requires `FRAME_ENCODING_ERROR` for values above 2^60. |
+| `frame_ncid_validation_deferred` | 1 | validates zero-length CID and `retire_prior_to <= seq` in the frame parser | validated by the connection | RFC 9000 §19.15 defines both as `FRAME_ENCODING_ERROR`. |
+| `frame_new_token_empty_accepted_by_ngtcp2` | 1 | rejects empty NEW_TOKEN | decoder accepts; connection layer rejects | RFC 9000 §19.7 requires a non-empty token (`FRAME_ENCODING_ERROR`). |
+| `frame_nonminimal_type_error_code` | 1 | `PROTOCOL_VIOLATION` (0x0a) | `FRAME_ENCODING_ERROR` (0x07) | RFC 9000 §12.4 forbids non-minimal frame-type encodings; anquic uses `PROTOCOL_VIOLATION`, ngtcp2 reports a frame-encoding error. |
+| `pkt_length_exceeds_buffer` | 49 | rejects | header decoder succeeds | Strict check that the long-header Length field fits within the supplied datagram (RFC 9000 §17.2 / §17.2.2; ngtcp2 checks after header decode in its connection path). |
+| `pkt_retry_token_representation` | 34 | Retry token length covers all bytes before the 16-byte integrity tag | reports `tokenlen = 0` in the header structure | RFC 9000 §17.2.5 defines the Retry Token as the variable-length token preceding the integrity tag; representation only. |
+| `pkt_short_header_without_pn_byte` | 6 | rejects | header decoder accepts a 1+DCID-length buffer | RFC 9000 §17.3.2 requires a packet number; a short header packet without a packet-number byte is truncated. |
+| `pkt_unknown_version_strict_semantics` | 46 | accepts header for dispatch | header decoder rejects/returns different status | Anti-amplification and Version Negotiation handling needs the unknown-version long header (RFC 9000 §17.2.1, §6). |
+| `pkt_unknown_version_type_mapping` | 12 | packet type from header bits | version-specific type mapping | Unknown versions cannot have a v1 type mapping; anquic reports the raw type bits. |
+| `tp_active_cid_limit_deferred` | 1 | rejects `active_connection_id_limit < 2` | accepted by the TP decoder | RFC 9000 §18.2 requires `TRANSPORT_PARAMETER_ERROR` for values below 2. |
+| `tp_duplicate_accepted_by_ngtcp2_decoder` | 5 | rejects duplicate parameters | decoder overwrites; connection may reject later | RFC 9000 §7.4.1 forbids duplicate transport parameters (`TRANSPORT_PARAMETER_ERROR`). |
+| `tp_udp_payload_min_deferred` | 3 | rejects `max_udp_payload_size < 1200` | accepted by the TP decoder | RFC 9000 §18.2 requires `TRANSPORT_PARAMETER_ERROR` for values below 1200. |
+
+All other compared cases produce identical accept/reject verdicts and decoded
+fields/error classes.
+
+### Connection-level 1-RTT differential (`tests/session_diff.py`)
+
+122 of 132 cases produce the exact same RFC 9000 transport error code (or
+both accept).  The remaining 10 are classified:
+
+| Category | Count | anquic | ngtcp2 | Rationale / RFC |
+| --- | ---: | --- | --- | --- |
+| `datagram_extension_unimplemented` | 8 | `FRAME_ENCODING_ERROR` | `PROTOCOL_VIOLATION` | Anquic does not implement RFC 9221 DATAGRAM frame types 0x30/0x31; ngtcp2 decodes them and rejects because the datagram transport parameter was not advertised. |
+| `frame_nonminimal_type_error_code` | 1 | `PROTOCOL_VIOLATION` | `FRAME_ENCODING_ERROR` | Same non-minimal frame-type encoding difference as above (RFC 9000 §12.4). |
+| `new_token_empty_error_precedence` | 1 | `FRAME_ENCODING_ERROR` | `PROTOCOL_VIOLATION` | Empty NEW_TOKEN sent by a client violates both the non-empty token rule and the server-only rule (RFC 9000 §19.7); the frame-encoding check runs first in anquic. |
+
+## Fixed during differential development
+
+- Retiring connection ID sequence number 0 while it is the active DCID is
+  rejected with `PROTOCOL_VIOLATION` (RFC 9000 §19.16; the server has only
+  issued sequence number 0).
+- `STREAMS_BLOCKED`, `DATA_BLOCKED`, `STREAM_DATA_BLOCKED` and
+  `MAX_STREAM_DATA` now validate stream direction, stream limits and
+  advertised flow-control limits (RFC 9000 §19.11–§19.14).
+- A received `CONNECTION_CLOSE` stops processing further frames in the same
+  packet (RFC 9000 §19.19).
+- Too-many-ACK-ranges is reported as `FRAME_ENCODING_ERROR` (RFC 9000 §19.3).
+
+## Known scope limitations
+
+These are intentionally outside the current implementation and are not
+claimed as compliant:
+
+- **0-RTT packets** are not processed (packet type 0x1 is ignored); there is no
+  early-data API.
+- **Server-side Retry** generation and token validation are not implemented.
+  The client verifies Retry integrity tags and updates its DCID/token.
+- **Stateless reset generation** by servers is not implemented; clients detect
+  a stateless reset using the peer's advertised reset token.
+- **Key update** supports the local transmit-side rotation primitive
+  (`conn_tx_key_update`), but receive-side key-phase tracking/rotation is not
+  automatically driven by the connection state machine.
+- **Connection ID rotation/migration** is not implemented: the endpoint sends
+  its single initial CID, counts received `NEW_CONNECTION_ID` frames up to the
+  active CID limit, and does not retain alternate peer CIDs or initiate path
+  migration.
+- **DATAGRAM frames** (RFC 9221), preferred address, and the `version_information`
+  transport parameters are not implemented.
+- **ECN**, pacing, PMTUD probes and full persistent-congestion/NewReno parity
+  are not implemented; loss detection uses the RFC 9002 packet-threshold/time
+  threshold model with basic slow start/avoidance.
+- **TLS**: certificate verification is available through
+  `config_client_verify`/CA file for clients; the server loads a certificate
+  chain and key.  Server-side ALPN selection is not configured, and session
+  tickets/resumption are not exposed.
+- **Split invariance** is tested at the datagram framing layer: `conn_recv`
+  expects one complete QUIC datagram per call (a sans-IO datagram API has no
+  partial-datagram state); reassembling a stream of length-prefixed datagrams
+  from arbitrary chunk splits produces identical results.

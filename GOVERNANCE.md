@@ -1,13 +1,13 @@
 # Governance
 
-anhttp1 is a small project with a deliberately simple decision process. This
+anquic is a small project with a deliberately simple decision process. This
 document says who decides what, and what evidence a decision needs.
 
 ## Roles
 
 **Maintainer.** Merges to the default branch, publishes releases, and holds the
 final say on parser semantics, the compliance whitelist, and benchmark scope.
-The maintainer is the only role that can approve a change to the llhttp
+The maintainer is the only role that can approve a change to the ngtcp2
 whitelist, the error classification, or a new external dependency.
 
 **Contributor.** Anyone who opens an issue, a design discussion, or a pull
@@ -23,11 +23,11 @@ become maintainers.
 
 | Kind of change | Repository |
 | --- | --- |
-| anhttp1 parser, chunked decoder, API, compliance tests, benchmarks and repository rules | This repository |
+| anquic parser, chunked decoder, API, compliance tests, benchmarks and repository rules | This repository |
 | AnLang language syntax/semantics, standard library, compiler (`anlangc`), LLVM backend | [Antruly/AnLangCode](https://github.com/Antruly/AnLangCode) / [Antruly/AnLang](https://github.com/Antruly/AnLang) |
 
 The AnLang compiler and standard library are external inputs consumed as a
-toolchain snapshot or checkout. anhttp1 must not modify the compiler to make a
+toolchain snapshot or checkout. anquic must not modify the compiler to make a
 test or benchmark pass; missing primitives are documented as limitations.
 
 ## Decision process
@@ -36,7 +36,7 @@ test or benchmark pass; missing primitives are documented as limitations.
 | --- | --- |
 | Bug fix, documentation, test | A pull request. The maintainer reviews and merges. |
 | New parser/decoder feature or API change | A pull request with logic, vector, split and differential evidence. |
-| New llhttp whitelist category or compliance rule change | A design discussion, RFC citation, and a matching update to `tests/compliance.py` and `docs/COMPLIANCE.md`. |
+| New differential divergence category or compliance rule change | A design discussion, RFC citation, and a matching update to the differential classifier and `docs/COMPLIANCE.md`. |
 | New external dependency or benchmark tool | A design discussion and an explicit maintainer scope decision; development-only references must not be vendored. |
 | Change to error codes or `parse_result` layout | A design discussion, tests updated, and migration notes in `CHANGELOG.md`. |
 | Breaking change | The same as above, plus a `!` marker and migration notes in the changelog. |
@@ -51,8 +51,8 @@ A decision — approval, rejection, or deferral — is expected to rest on:
   claims must cite the measured conditions and instruction counts where
   applicable.
 - **Strictness and scope fit.** Whether the change preserves RFC 9112 strict
-  parsing, the verilith-http 0.1.0 strict-mode baseline, and the documented
-  llhttp compatibility policy.
+  parsing, RFC 9000/9001/9002 semantics, and the documented ngtcp2
+  differential/divergence policy in `docs/COMPLIANCE.md`.
 - **Honesty about gaps.** Missing compiler primitives, sub-2× performance
   targets, or unsupported edge cases must be documented instead of hidden by
   changing the benchmark or deleting a message.

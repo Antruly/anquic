@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes are provided for the latest state of `master` (and the default
-branch of the repository's upstream). anhttp1 is pre-1.0; until the first tagged
+branch of the repository's upstream). anquic is pre-1.0; until the first tagged
 release, fixes land on the default branch. Upgrade before reporting a problem
 that may already have been resolved.
 
@@ -17,13 +17,13 @@ security contact. Include:
 
 - the affected revision;
 - operating system and architecture;
-- the affected component (`parse.anl`, `scan.anl`, `chunked.anl`, `api.anl`, or
-  the test CLI);
-- impact, the exact message bytes or record stream that reproduces it, and any
+- the affected component (`wire.anl`, `frame.anl`, `aead.anl`, `conn.anl`,
+  `stream.anl`, `tls.anl`, `ffi/`, or the test CLI);
+- impact, the exact datagram/frame bytes or sequence that reproduces it, and any
   suggested mitigation;
-- whether the issue is a parser crash/hang, incorrect framing decision,
-  smuggling-class acceptance, or a deviation from the documented RFC/llhttp
-  compliance rules.
+- whether the issue is a parser crash/hang, incorrect accept/reject or error
+  code, cryptographic/key-schedule issue, or a deviation from the documented
+  RFC 9000/9001/9002 compliance rules.
 
 Remove credentials, tokens, private paths, and unintended personal data from
 logs and sample inputs.
@@ -33,32 +33,36 @@ remediation and disclosure timing with the reporter.
 
 ## Security boundary
 
-anhttp1 is a parser library, not a server or sandbox.
+anquic is a sans-IO protocol library, not a server, transport or sandbox.
 
 - **Inputs are untrusted bytes.** Parsing must be memory-safe and terminate on
-  adversarial, truncated, or malformed HTTP/1.x input. The differential corpora
-  and split tests cover malformed messages, obs-fold, bare LF/CR, conflicting
-  `Content-Length`/`Transfer-Encoding`, Host errors, chunk extensions, overflow
-  and chunked malformations.
+  adversarial, truncated, or malformed QUIC datagrams. The differential and
+  fuzz suites cover malformed headers, truncated frames, invalid ACK ranges,
+  flow-control/stream-limit violations, unknown packet/frame types and
+  adversarial handshake sequences.
 - **The library does not perform I/O.** It does not open sockets, files or
-  network connections, and does not allocate beyond the caller-supplied header
-  span vector growth (the CLI/test helpers additionally allocate result strings
-  and hash buffers).
-- **Callers own buffers.** Header name/value spans are byte offsets into the
-  input buffer; callers must keep that buffer alive while using `str.slice`
-  views. The chunked decoder mutates the caller's `std.vec` in place and treats
-  the leading `len` elements as encoded input.
-- **Limits are the caller's responsibility.** `max_headers` is configurable;
-  callers should bound input size, header count and body lengths for their
-  application. The parser reports a body framing result but does not consume or
-  buffer the body.
-- **Strict mode is intentional.** anhttp1 rejects several constructs llhttp
-  accepts (or vice versa); see [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) for the
-  exact documented deviations and RFC rationale. A difference that is not in the
-  whitelist is a bug.
-- **Development references are not runtime dependencies.** llhttp,
-  picohttpparser and verilith-http are used only for development-time
-  comparison and are not distributed with this repository. See
+  network connections. The caller supplies datagrams to `conn_recv` and
+  receives datagrams from `conn_send`; timers are driven by caller-supplied
+  timestamps and `conn_expiry`.
+- **Callers own buffers and transport.** Datagrams are byte strings; the
+  connection uses internal buffers for CRYPTO/stream data and returns stream
+  data as zero-copy views/strings backed by its stream buffers, so callers must
+  consume or copy them before freeing the connection.
+- **Cryptography and TLS are OpenSSL's responsibility.** Packet protection,
+  HKDF, AEAD, header protection and TLS 1.3 run inside OpenSSL 3.5 via the FFI
+  bridge. Key material must be handled according to OpenSSL and caller policy;
+  secret random values and certificate files are caller-controlled.
+- **Limits are the caller's responsibility.** The implementation bounds CRYPTO
+  buffers, stream buffers, stream slots and ACK ranges, but callers must bound
+  number of connections, datagram sizes, application-level stream data and
+  certificate policy for their service.
+- **Strict mode is intentional.** anquic rejects constructs that ngtcp2 accepts
+  at a decoder layer (and vice versa); see
+  [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) for the classified deviations and
+  RFC rationale. A difference that is not in the whitelist is a bug.
+- **Development references are not runtime dependencies beyond OpenSSL.**
+  ngtcp2 and valk are used only for development-time comparison and are not
+  distributed with this repository. See
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Generated binaries
@@ -71,7 +75,7 @@ differential testing and is not a hardened network service.
 
 ## Cryptography notice
 
-`src/sha256.anl` is a small pure-AnLang SHA-256 implementation used by the test
-CLI to hash decoded chunked bodies for differential comparison. It is not an
-audited cryptographic library and should not be used as a general-purpose
-security primitive.
+All cryptographic operations are performed by OpenSSL 3.5 (`libcrypto`/
+`libssl`). anquic does not implement cryptographic primitives itself. The
+library and its test oracles are not an audited security product; the
+self-signed certificate/key under `tests/certs/` is for local tests only.
