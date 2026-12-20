@@ -490,6 +490,35 @@
       (cast wrap i64 meta))))
     (return (ne r (const i32 0))))
 
+  ;; Fast short/long header cases: writes the 8-byte-DCID header and seals
+  ;; in one shim call.  Returns 0 if the fast path is unavailable.
+  (fn cipher_seal_short8
+    (inline)
+    (params (h i64) (pn u64) (pkt_h i64) (dcid_le u64) (first u64)
+            (payload_h i64) (payload_off u64) (pt_len u64) (pn_len u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl seal_short8
+      h (cast wrap i64 pn) pkt_h (cast wrap i64 dcid_le)
+      (cast wrap i64 first) payload_h (cast wrap i64 payload_off)
+      (cast wrap i64 pt_len) (cast wrap i64 pn_len))))
+    (return (ne r (const i32 0))))
+
+  (fn cipher_seal_long8
+    (inline)
+    (params (h i64) (pn u64) (pkt_h i64) (ptype u64) (dcid_le u64)
+            (pn_len u64) (payload_h i64) (payload_off u64) (pt_len u64))
+    (ret u64)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl seal_long8
+      h (cast wrap i64 pn) pkt_h (cast wrap i64 ptype)
+      (cast wrap i64 dcid_le) (cast wrap i64 pn_len)
+      payload_h (cast wrap i64 payload_off) (cast wrap i64 pt_len))))
+    (if (gt r (const i32 0))
+      (do (return (cast wrap u64 r)))
+      (do))
+    (return (const u64 0)))
+
   ;; Removes header protection, recovers the packet number, and opens the
   ;; payload in one shim call.  The result words are written to the cipher
   ;; handle scratch area (offsets 256 and 264) for core bytes.load_u64_le.
