@@ -52,6 +52,15 @@ Entries are generated from conventional commit subjects.
   into the output packet (no intermediate copy), optimized header construction
   and parsing with the primitives-v3 `bytes` operations, and inlined frame
   parsers / STREAM-first dispatch for `frame_parse_stream`.
+- Reworked the packet-protection shim's AES-GCM fast path: AAD and
+  tail/finalization bookkeeping now run directly around OpenSSL's fused
+  AES-NI GCM entry points, AES-NI CTR/block routines and the GCM context's
+  GHASH callback, with combined tail GHASH, a wide partial-block CTR call
+  when payload/tag room permits, overlapped header-protection mask work and
+  in-place tag preservation.  Added 8-byte-DCID short/long header fast shim
+  calls and skipped redundant `bytes.reserve` calls when capacity is already
+  sufficient; the EVP fallback remains for ChaCha20-Poly1305 and
+  non-AES-NI/AVX hosts.
 - anquic binaries now link the workspace OpenSSL static archives (`libssl.a`,
   `libcrypto.a`), reducing peak RSS below the ngtcp2 harness; `Makefile`
   tracks FFI sources as prerequisites.
@@ -60,4 +69,5 @@ Entries are generated from conventional commit subjects.
   unchanged).
 - Updated benchmark documentation with before/after tables, callgrind
   instruction evidence and Step 1/Step 2 status: Step 1 (≥1.2× over ngtcp2)
-  is met on all eight workloads, Step 2 (≥1.3×) on six.
+  and Step 2 (≥1.3×) are met on all eight workloads (`initial_handshake`
+  1.37×, `session_throughput` 1.38×, RSS below ngtcp2).
