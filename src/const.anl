@@ -64,7 +64,7 @@
   (fn err_aead_limit_reached (params) (ret u64) (effects) (return (const u64 15)))
   (fn err_no_viable_path (params) (ret u64) (effects) (return (const u64 16)))
   (fn err_crypto_base (params) (ret u64) (effects) (return (const u64 256)))
-  (fn err_too_many_ack_ranges (params) (ret u64) (effects) (return (const u64 17)))
+  (fn err_too_many_ack_ranges (params) (ret u64) (effects) (return (const u64 7)))
 
   ;; Transport parameter IDs
   (fn tp_orig_dcid (params) (ret u64) (effects) (return (const u64 0)))

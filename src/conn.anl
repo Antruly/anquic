@@ -23,7 +23,7 @@
   (import "aead.anl"
     (only cipher_new cipher_free cipher_init_from_secret cipher_initial
           cipher_seal_payload cipher_open_payload cipher_update_inplace cipher_is_ready
-          cipher_set_hp_owns cipher_kind cipher_hp_mask))
+          cipher_set_hp_owns cipher_kind cipher_hp_mask o_secret o_sec_len))
   (import "wire.anl"
     (only pkt_parse pkt_open_buf pkt_open_basic seal_long seal_short unprotect_header decode_pn
           put_pn_buf pn_encode_len vn_build vn_contains_version
@@ -1408,6 +1408,35 @@
     (call conn_ev_push0 h (const u64 5) code (const u64 0))
     (return (const unit)))
 
+  ;; Validate a STREAM-related send-side stream ID (MAX_STREAM_DATA /
+  ;; STREAM_DATA_BLOCKED) using the same direction/open/limit rules as
+  ;; ngtcp2.
+  (fn conn_stream_check_send
+    (params (h i64) (sid u64))
+    (ret u64)
+    (effects io alloc)
+    (let role (call conn_role h))
+    (let uni (ne (band sid (const u64 2)) (const u64 0)))
+    (let local_init (eq (band sid (const u64 1)) role))
+    (if uni
+      (do
+        (if (not local_init) (do (return (call err_stream_state))) (do))
+        (if (eq (call conn_stream_slot h sid) (const u64 0))
+          (do (return (call err_stream_state)))
+          (do))
+        (return (const u64 0)))
+      (do))
+    (if local_init
+      (do
+        (if (eq (call conn_stream_slot h sid) (const u64 0))
+          (do (return (call err_stream_state)))
+          (do)))
+      (do
+        (let seq (shr sid (const u64 2)))
+        (let lim (call b_get_u64 h (const u64 1064)))
+        (if (ge seq lim) (do (return (call err_stream_limit))) (do))))
+    (return (const u64 0)))
+
   (fn conn_handle_frame
     (params (h i64) (lvl u64) (pkt_kind u64) (fi frame_info) (pt string)
             (src_h i64) (pt_base u64) (now u64))
@@ -1473,6 +1502,11 @@
         (let sid17 (get fi stream_id))
         (let val17 (get fi max_val))
         (drop fi)
+        (let chk17 (call conn_stream_check_send h sid17))
+        (if (ne chk17 (const u64 0)) (do (return chk17)) (do))
+        (if (eq (call conn_stream_slot h sid17) (const u64 0))
+          (do (let snew (call conn_stream_new h sid17)))
+          (do))
         (call conn_stream_update_send_max h sid17 val17)
         (return (const u64 0)))
       (do))
@@ -1485,8 +1519,61 @@
         (if (gt val18 old18) (do (let w18 (call b_set_u64 h offv18 val18))) (do))
         (return (const u64 0)))
       (do))
-    (if (and (ge ftype (const u64 20)) (le ftype (const u64 23)))
-      (do (drop fi) (return (const u64 0)))
+    (if (eq ftype (const u64 20))
+      (do
+        (let val20 (get fi max_val))
+        (drop fi)
+        (if (gt val20 (call b_get_u64 h (const u64 1024)))
+          (do (return (call err_flow_control)))
+          (do))
+        (return (const u64 0)))
+      (do))
+    (if (eq ftype (const u64 21))
+      (do
+        (let sid21 (get fi stream_id))
+        (let val21 (get fi max_val))
+        (drop fi)
+        (let role21 (call conn_role h))
+        (let uni21 (ne (band sid21 (const u64 2)) (const u64 0)))
+        (let local21 (eq (band sid21 (const u64 1)) role21))
+        (if uni21
+          (do
+            ;; Peer can only report being blocked on a peer-initiated
+            ;; unidirectional stream.
+            (if local21 (do (return (call err_stream_state))) (do))
+            (let seq21 (shr sid21 (const u64 2)))
+            (if (ge seq21 (call b_get_u64 h (const u64 1072)))
+              (do (return (call err_stream_limit)))
+              (do)))
+          (do
+            (let chk21 (call conn_stream_check_send h sid21))
+            (if (ne chk21 (const u64 0)) (do (return chk21)) (do))))
+        (let lim21 (const u64 0))
+        (if uni21
+          (do (set lim21 (call b_get_u64 h (const u64 1056))))
+          (do (set lim21 (call b_get_u64 h (const u64 1048)))))
+        (let slot21 (call conn_stream_slot h sid21))
+        (if (ne slot21 (const u64 0))
+          (do
+            (let tbl21 (call b_get_i64 h (const u64 1096)))
+            (set lim21 (call b_get_u64 tbl21 (add slot21 (call s_recv_max)))))
+          (do))
+        (if (gt val21 lim21)
+          (do (return (call err_flow_control)))
+          (do))
+        (return (const u64 0)))
+      (do))
+    (if (or (eq ftype (const u64 22)) (eq ftype (const u64 23)))
+      (do
+        (let val22 (get fi max_val))
+        (drop fi)
+        (let lim22 (if (eq ftype (const u64 22))
+                     (call b_get_u64 h (const u64 1064))
+                     (call b_get_u64 h (const u64 1072))))
+        (if (gt val22 lim22)
+          (do (return (call err_stream_limit)))
+          (do))
+        (return (const u64 0)))
       (do))
     (if (eq ftype (const u64 24))
       (do
@@ -1500,12 +1587,10 @@
       (do))
     (if (eq ftype (const u64 25))
       (do
-        (let seq25 (get fi max_val))
+        ;; Only sequence number 0 has been issued, and it is the active
+        ;; DCID; retiring it (or any unissued CID) is a protocol error.
         (drop fi)
-        (if (gt seq25 (const u64 0))
-          (do (return (call err_protocol_violation)))
-          (do))
-        (return (const u64 0)))
+        (return (call err_protocol_violation)))
       (do))
     (if (eq ftype (const u64 26))
       (do
@@ -1937,7 +2022,10 @@
                 (if (le fnext foff)
                   (do (set ferr (call err_frame_encoding)))
                   (do))
-                (set foff fnext)))))))
+                (if (and (eq herr (const u64 0))
+                         (ne (call b_get_u64 h (const u64 48)) (const u64 0)))
+                  (do (set foff pt_len))
+                  (do (set foff fnext)))))))))
     (if (ne ferr (const u64 0))
       (do (return (make dp_res (field stop (const bool true)) (field next pos) (field err ferr))))
       (do))
@@ -2708,6 +2796,28 @@
     (ret string)
     (effects io alloc)
     (return (call conn_load_cid h (const u64 1408) (const u64 1416))))
+
+  ;; Read-only access to the installed traffic secret for a level.  Used by
+  ;; tests and differential tooling to construct synthetic protected packets.
+  (fn conn_tx_traffic_secret
+    (params (h i64) (lvl u64))
+    (ret string)
+    (effects io alloc)
+    (let c (call conn_tx_cipher h lvl))
+    (if (eq c (const i64 0)) (do (return "")) (do))
+    (let sl (call b_get_u64 c (call o_sec_len)))
+    (if (eq sl (const u64 0)) (do (return "")) (do))
+    (return (call b_slice_to_string c (call o_secret) sl)))
+
+  (fn conn_rx_traffic_secret
+    (params (h i64) (lvl u64))
+    (ret string)
+    (effects io alloc)
+    (let c (call conn_rx_cipher h lvl))
+    (if (eq c (const i64 0)) (do (return "")) (do))
+    (let sl (call b_get_u64 c (call o_sec_len)))
+    (if (eq sl (const u64 0)) (do (return "")) (do))
+    (return (call b_slice_to_string c (call o_secret) sl)))
 
   (fn conn_peer_cid
     (params (h i64))

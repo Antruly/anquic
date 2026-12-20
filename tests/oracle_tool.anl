@@ -2,10 +2,16 @@
   (module anquic.tests.oracle_tool)
 
   (import "../src/util.anl"
-    (only buf_from_hex b_take_string varint_get rd_u8))
+    (only buf_from_hex b_take_string varint_get rd_u8 buf_out buf_from_string
+          b_append_zeros hex_encode_buf b_slice_to_string))
   (import "../src/wire.anl"
-    (only pkt_parse pkt_parse_long pkt_parse_short tp_decode))
+    (only pkt_parse pkt_parse_long pkt_parse_short tp_decode seal_long seal_short))
   (import "../src/frame.anl" (only frame_parse))
+  (import "../src/aead.anl" (only cipher_initial cipher_free cipher_kind))
+  (import "../src/conn.anl"
+    (only conn_new config_client config_server conn_recv conn_send
+          conn_handshake_complete conn_peer_cid conn_tx_cipher conn_error_code
+          conn_free conn_config))
 
   (fn hexs
     (params (hx string))
@@ -133,6 +139,106 @@
     (drop h)
     (return (const u32 0)))
 
+
+  (fn do_initpkt
+    (params (dcid_hex string) (payload_hex string))
+    (ret u32)
+    (effects io alloc)
+    (let dh (call buf_from_hex dcid_hex))
+    (let dcid (call b_take_string dh))
+    (let ph (call buf_from_hex payload_hex))
+    ;; Pad to satisfy the 1200-byte client Initial datagram minimum.
+    (let guard (const bool true))
+    (while (and guard (lt (bytes.len ph) (const u64 1160)))
+      (do (let z (bytes.append_u8 ph (const u32 0)))))
+    (let plen (bytes.len ph))
+    (let scid "0102030405060708")
+    (let c (call cipher_initial dcid (const bool false) (const bool true)))
+    (let out (call buf_out (const u64 1400)))
+    (let n (call seal_long out (const u64 0) dcid scid "" (const u64 2) (const u64 4) ph (const u64 0) plen c))
+    (call cipher_free c)
+    (bytes.free ph)
+    (if (eq n (const u64 0))
+      (do (println "ERR") (return (const u32 1)))
+      (do))
+    (println (call hex_encode_buf out (const u64 0) n))
+    (bytes.free out)
+    (return (const u32 0)))
+
+  (fn do_conn_init
+    (params (hx string))
+    (ret u32)
+    (effects io alloc)
+    (let bh (call buf_from_hex hx))
+    (let dg (call b_take_string bh))
+    (let h (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") (const u64 1000)))
+    (if (eq h (const i64 0))
+      (do (println "ERR 255") (return (const u32 1)))
+      (do))
+    (let er (call conn_recv h dg (const u64 0) (str.len dg) (const u64 1000)))
+    (let cc (call conn_error_code h))
+    (print "ER ") (print er) (print " ") (println cc)
+    (call conn_free h)
+    (return (const u32 0)))
+
+
+  (fn pump_pair
+    (params (from i64) (to i64) (now u64))
+    (ret u64)
+    (effects io alloc)
+    (let sent (const u64 0))
+    (let go (const bool true))
+    (while go
+      (do
+        (let d (call conn_send from now))
+        (if (gt (str.len d) (const u64 0))
+          (do
+            (set sent (add sent (const u64 1)))
+            (let er (call conn_recv to d (const u64 0) (str.len d) now)))
+          (do (set go (const bool false))))))
+    (return sent))
+
+  (fn do_ours_1rtt
+    (params (payload_hex string))
+    (ret u32)
+    (effects io alloc)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let i (const u64 0))
+    (while (and (lt i (const u64 40)) (not (and (call conn_handshake_complete hc) (call conn_handshake_complete hs))))
+      (do
+        (let a (call pump_pair hc hs now))
+        (let b (call pump_pair hs hc now))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (if (not (and (call conn_handshake_complete hc) (call conn_handshake_complete hs)))
+      (do (println "ER 255 0 handshake=0") (call conn_free hc) (call conn_free hs) (return (const u32 1)))
+      (do))
+    (let cipher (call conn_tx_cipher hc (const u64 2)))
+    (let kind (call cipher_kind cipher))
+    (let dcid (call conn_peer_cid hc))
+    (let ph (call buf_from_hex payload_hex))
+    (let plen (bytes.len ph))
+    (if (eq plen (const u64 0))
+      (do (let z (bytes.append_u8 ph (const u32 1))) (set plen (const u64 1)))
+      (do))
+    (let out (call buf_out (const u64 1400)))
+    (let n (call seal_short out dcid (const u64 100000) (const u64 4)
+             (const bool false) (const bool false) ph (const u64 0) plen cipher))
+    (if (eq n (const u64 0))
+      (do (println "ER 255 0 seal=0") (call conn_free hc) (call conn_free hs) (return (const u32 1)))
+      (do))
+    (let pkt (call b_slice_to_string out (const u64 0) n))
+    (let er (call conn_recv hs pkt (const u64 0) n now))
+    (let cc (call conn_error_code hs))
+    (print "ER ") (print er) (print " ") (print cc)
+    (print " kind=") (print kind) (print " dcidlen=") (print (str.len dcid))
+    (print " pktlen=") (println n)
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const u32 0)))
+
   (fn main
     (params) (ret u32) (effects io alloc)
     (let mode (args.get (const u64 0)))
@@ -147,5 +253,15 @@
         (let dl (call parse_u64_arg (const u64 2)))
         (return (call do_pkt (args.get (const u64 1)) dl)))
       (do))
-    (println "usage: oracle_tool frame|tp|pkt <hex> [dcidlen]")
+    (if (str.eq mode "initpkt")
+      (do
+        (return (call do_initpkt (args.get (const u64 1)) (args.get (const u64 2)))))
+      (do))
+    (if (str.eq mode "conn_init")
+      (do (return (call do_conn_init (args.get (const u64 1)))))
+      (do))
+    (if (str.eq mode "ours_1rtt")
+      (do (return (call do_ours_1rtt (args.get (const u64 1)))))
+      (do))
+    (println "usage: oracle_tool frame|tp|pkt|initpkt|conn_init ...")
     (return (const u32 2))))
