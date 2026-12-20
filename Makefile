@@ -1,0 +1,99 @@
+ANLANGC ?= /home/zwy/projects/http3-refs/toolchain/anlangc
+ANLANG_STD ?= /home/zwy/projects/http3-refs/toolchain/std
+OPENSSL_DIR ?= /home/zwy/projects/http3-refs/openssl35
+NGTCP2_DIR ?= /home/zwy/projects/http3-refs/ngtcp2
+NGTCP2_BUILD ?= $(NGTCP2_DIR)/build-ng
+ANLANG_INCLUDE_PATH := $(ANLANG_STD)
+export ANLANG_INCLUDE_PATH
+
+CLANG ?= clang
+CC ?= clang
+BUILD := build
+ABI := ffi/x86_64-linux.uvabi
+UVB := ffi/anquic_ossl.uvb
+BRIDGE := ffi/anquic_bridge.c
+SRCS := $(wildcard src/*.anl)
+
+NATIVE_FLAGS := -O3 -march=native
+BASELINE_FLAGS := -O3
+OSSL_INC := -I$(OPENSSL_DIR)/include
+OSSL_LIBDIRS := -L$(OPENSSL_DIR)/lib64 -L$(OPENSSL_DIR)/lib -Wl,-rpath,$(OPENSSL_DIR)/lib64 -Wl,-rpath,$(OPENSSL_DIR)/lib
+OSSL_LIBS := -lssl -lcrypto -ldl -lm
+NGTCP2_INC := -I$(NGTCP2_DIR)/lib -I$(NGTCP2_DIR)/lib/includes -I$(NGTCP2_BUILD) -I$(NGTCP2_BUILD)/lib/includes
+NGTCP2_LIBS := $(NGTCP2_BUILD)/lib/libngtcp2.a $(NGTCP2_BUILD)/crypto/ossl/libngtcp2_crypto_ossl.a
+
+.PHONY: all prepare check build build-baseline test diff-test split-test fuzz-test oracle bench clean
+
+all: build
+
+prepare:
+	@mkdir -p $(BUILD)
+
+define build_anl
+	$(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) $(1) $(2).ll
+	$(CLANG) $(3) $(2).ll $(BRIDGE) $(OSSL_INC) $(OSSL_LIBDIRS) $(OSSL_LIBS) -o $(2)
+endef
+
+check: $(SRCS) tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/oracle_tool.anl tests/bench/bench_anquic.anl
+	@mkdir -p $(BUILD)
+	@for f in src/*.anl tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/oracle_tool.anl tests/bench/bench_anquic.anl; do \
+	  echo "check $$f"; \
+	  $(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) "$$f" "$(BUILD)/check.ll" || exit 1; \
+	done
+	@rm -f $(BUILD)/check.ll
+
+build: prepare $(BUILD)/anquic $(BUILD)/vectors_test $(BUILD)/logic_test $(BUILD)/conn_test $(BUILD)/split_test $(BUILD)/oracle_tool
+
+build-baseline: prepare
+	$(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) tests/bench/bench_anquic.anl $(BUILD)/bench_anquic_baseline.ll
+	$(CLANG) $(BASELINE_FLAGS) $(BUILD)/bench_anquic_baseline.ll $(BRIDGE) $(OSSL_INC) $(OSSL_LIBDIRS) $(OSSL_LIBS) -o $(BUILD)/bench_anquic_baseline
+
+$(BUILD)/anquic: src/main.anl $(SRCS) | prepare
+	$(call build_anl,src/main.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/vectors_test: tests/vectors_test.anl $(SRCS) | prepare
+	$(call build_anl,tests/vectors_test.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/logic_test: tests/logic_test.anl $(SRCS) | prepare
+	$(call build_anl,tests/logic_test.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/conn_test: tests/conn_test.anl $(SRCS) | prepare
+	$(call build_anl,tests/conn_test.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/split_test: tests/split_test.anl $(SRCS) | prepare
+	$(call build_anl,tests/split_test.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/oracle_tool: tests/oracle_tool.anl $(SRCS) | prepare
+	$(call build_anl,tests/oracle_tool.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/oracle: tests/diff/oracle.c | prepare
+	$(CC) -O2 $(NGTCP2_INC) $(OSSL_INC) tests/diff/oracle.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@
+
+oracle: $(BUILD)/oracle
+
+test: build oracle
+	./tests/run_tests.sh
+
+diff-test: build oracle
+	python3 tests/diff_test.py
+
+split-test: build
+	./$(BUILD)/split_test
+
+fuzz-test: build
+	python3 tests/fuzz_test.py
+
+$(BUILD)/bench_anquic: tests/bench/bench_anquic.anl $(SRCS) | prepare
+	$(call build_anl,tests/bench/bench_anquic.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/bench_ngtcp2: tests/bench/bench_ngtcp2.c | prepare
+	$(CC) -O3 $(NGTCP2_INC) $(OSSL_INC) tests/bench/bench_ngtcp2.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@
+
+$(BUILD)/bench_ngtcp2_native: tests/bench/bench_ngtcp2.c | prepare
+	$(CC) -O3 -march=native $(NGTCP2_INC) $(OSSL_INC) tests/bench/bench_ngtcp2.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@
+
+bench: build-baseline $(BUILD)/bench_anquic $(BUILD)/bench_ngtcp2 $(BUILD)/bench_ngtcp2_native
+	./tests/bench/run_bench.sh
+
+clean:
+	rm -rf $(BUILD)

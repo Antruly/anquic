@@ -1,0 +1,84 @@
+(anl 1
+  (module anquic.interval)
+
+  (import "util.anl"
+    (only b_get_u64 b_set_u64 b_move_within buf_new b_len max_u64 min_u64))
+
+  (type struct iv_res
+    (field ok bool)
+    (field count u64))
+
+  ;; Interval list stored as sorted, non-overlapping, non-adjacent [lo,hi)
+  ;; pairs in a bytes handle (16 bytes per entry). Merges overlapping and
+  ;; adjacent ranges.
+  (fn iv_add
+    (params (h i64) (n u64) (off u64) (lenv u64))
+    (ret iv_res)
+    (effects io alloc)
+    (if (eq lenv (const u64 0))
+      (do (return (make iv_res (field ok (const bool true)) (field count n))))
+      (do))
+    (let end (add off lenv))
+    (if (lt end off)
+      (do (return (make iv_res (field ok (const bool false)) (field count n))))
+      (do))
+    ;; i = first interval whose hi >= off
+    (let i (const u64 0))
+    (let go (const bool true))
+    (while (and go (lt i n))
+      (do
+        (let hi (call b_get_u64 h (add (mul i (const u64 16)) (const u64 8))))
+        (if (ge hi off)
+          (do (set go (const bool false)))
+          (do (set i (add i (const u64 1)))))))
+    ;; j = first interval with lo > end
+    (let j i)
+    (let mlo off)
+    (let mhi end)
+    (let go2 (const bool true))
+    (while (and go2 (lt j n))
+      (do
+        (let lo2 (call b_get_u64 h (mul j (const u64 16))))
+        (let hi2 (call b_get_u64 h (add (mul j (const u64 16)) (const u64 8))))
+        (if (gt lo2 mhi)
+          (do (set go2 (const bool false)))
+          (do
+            (if (lt lo2 mlo) (do (set mlo lo2)) (do))
+            (if (gt hi2 mhi) (do (set mhi hi2)) (do))
+            (set j (add j (const u64 1)))))))
+    (let removed (sub j i))
+    (let newn (add (sub n removed) (const u64 1)))
+    (if (gt newn (const u64 64))
+      (do (return (make iv_res (field ok (const bool false)) (field count n))))
+      (do))
+    ;; move tail intervals [j..n) to [i+1..)
+    (let tail_cnt (sub n j))
+    (if (gt tail_cnt (const u64 0))
+      (do
+        (let mv (call b_move_within h (mul (add i (const u64 1)) (const u64 16))
+                   (mul j (const u64 16)) (mul tail_cnt (const u64 16)))))
+      (do))
+    (let s0 (call b_set_u64 h (mul i (const u64 16)) mlo))
+    (let s1 (call b_set_u64 h (add (mul i (const u64 16)) (const u64 8)) mhi))
+    (return (make iv_res (field ok (const bool true)) (field count newn))))
+
+  ;; Contiguous end starting at 0.
+  (fn iv_contig
+    (params (h i64) (n u64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq n (const u64 0))
+      (do (return (const u64 0)))
+      (do))
+    (let lo (call b_get_u64 h (const u64 0)))
+    (if (ne lo (const u64 0))
+      (do (return (const u64 0)))
+      (do))
+    (return (call b_get_u64 h (const u64 8))))
+
+  (fn iv_new
+    (params)
+    (ret i64)
+    (effects io alloc)
+    (return (call buf_new (const u64 1024))))
+)

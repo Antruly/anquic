@@ -1,0 +1,473 @@
+/*
+ * anquic FFI bridge.
+ *
+ * AnLang's FFI surface has no raw pointer dereference or allocation
+ * primitives.  This file provides the minimal ABI bridge needed to:
+ *   1. read/write fields in AnLang `bytes` heap buffers from C/OpenSSL;
+ *   2. convert between raw pointers and i64 handles;
+ *   3. allocate OSSL_DISPATCH tables and marshal OpenSSL QUIC TLS
+ *      callbacks (RFC 9001 / OpenSSL 3.5 SSL_set_quic_tls_cbs) into an
+ *      event queue that AnLang consumes after each SSL_do_handshake call.
+ *
+ * It contains no QUIC protocol, framing, key schedule or TLS policy logic.
+ * All of that lives in the AnLang sources under src/.
+ */
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Layout of AnLang's `bytes` handle header (emitted by the compiler). */
+typedef struct AnqBytesHdr {
+  uint8_t *data;
+  int64_t len;
+  int64_t cap;
+} AnqBytesHdr;
+
+static AnqBytesHdr *anquic_hdr(int64_t handle) {
+  if (handle <= 0) return NULL;
+  return (AnqBytesHdr *)(uintptr_t)handle;
+}
+
+uint8_t *anquic_buf_data(int64_t handle) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  return h ? h->data : NULL;
+}
+
+uint8_t *anquic_buf_ptr(int64_t handle, int64_t off) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || off > h->cap) return NULL;
+  return h->data + off;
+}
+
+int64_t anquic_buf_len(int64_t handle) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  return h ? h->len : 0;
+}
+
+int64_t anquic_buf_cap(int64_t handle) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  return h ? h->cap : 0;
+}
+
+int32_t anquic_buf_set_len(int64_t handle, int64_t len) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || len < 0 || len > h->cap) return 0;
+  h->len = len;
+  return 1;
+}
+
+int32_t anquic_buf_zero(int64_t handle, int64_t off, int64_t len) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || len < 0 || off > h->cap - len) return 0;
+  memset(h->data + off, 0, (size_t)len);
+  return 1;
+}
+
+int32_t anquic_buf_write(int64_t handle, int64_t off, const void *src,
+                         int64_t len) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || !src || off < 0 || len < 0 || off > h->cap - len) return 0;
+  memcpy(h->data + off, src, (size_t)len);
+  return 1;
+}
+
+int32_t anquic_buf_read(int64_t handle, int64_t off, void *dst, int64_t len) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || !dst || off < 0 || len < 0 || off > h->len - len) return 0;
+  memcpy(dst, h->data + off, (size_t)len);
+  return 1;
+}
+
+int32_t anquic_buf_copy(int64_t dst, int64_t doff, int64_t src, int64_t soff,
+                        int64_t len) {
+  AnqBytesHdr *d = anquic_hdr(dst);
+  AnqBytesHdr *s = anquic_hdr(src);
+  if (!d || !s || doff < 0 || soff < 0 || len < 0) return 0;
+  if (doff > d->cap - len || soff > s->len - len) return 0;
+  memmove(d->data + doff, s->data + soff, (size_t)len);
+  return 1;
+}
+
+int32_t anquic_buf_get_u8(int64_t handle, int64_t off) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || off >= h->len) return 0;
+  return (int32_t)h->data[off];
+}
+
+int32_t anquic_buf_set_u8(int64_t handle, int64_t off, int32_t v) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || off >= h->cap) return 0;
+  h->data[off] = (uint8_t)v;
+  return 1;
+}
+
+int32_t anquic_buf_get_u32(int64_t handle, int64_t off) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || off > h->len - 4) return 0;
+  uint32_t v;
+  memcpy(&v, h->data + off, 4);
+  return (int32_t)v;
+}
+
+int32_t anquic_buf_set_u32(int64_t handle, int64_t off, int32_t val) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || off > h->cap - 4) return 0;
+  uint32_t v = (uint32_t)val;
+  memcpy(h->data + off, &v, 4);
+  return 1;
+}
+
+int64_t anquic_buf_get_u64(int64_t handle, int64_t off) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || off > h->len - 8) return 0;
+  uint64_t v;
+  memcpy(&v, h->data + off, 8);
+  return (int64_t)v;
+}
+
+int32_t anquic_buf_set_u64(int64_t handle, int64_t off, int64_t val) {
+  AnqBytesHdr *h = anquic_hdr(handle);
+  if (!h || off < 0 || off > h->cap - 8) return 0;
+  uint64_t v = (uint64_t)val;
+  memcpy(h->data + off, &v, 8);
+  return 1;
+}
+
+void *anquic_alloc(uint64_t n) {
+  if (n == 0) n = 1;
+  return malloc((size_t)n);
+}
+
+void anquic_free(void *p) { free(p); }
+
+void *anquic_null(void) { return NULL; }
+
+int64_t anquic_ptr_to_i64(const void *p) { return (int64_t)(uintptr_t)p; }
+
+void *anquic_i64_to_ptr(int64_t v) { return (void *)(uintptr_t)(uint64_t)v; }
+
+void anquic_write_u64(void *p, uint64_t v) {
+  if (p) memcpy(p, &v, 8);
+}
+
+void anquic_write_i64(void *p, int64_t v) {
+  if (p) memcpy(p, &v, 8);
+}
+
+void anquic_write_u32(void *p, uint32_t v) {
+  if (p) memcpy(p, &v, 4);
+}
+
+void anquic_write_ptr(void *p, const void *v) {
+  if (p) memcpy(p, &v, sizeof(v));
+}
+
+uint64_t anquic_read_u64(const void *p) {
+  uint64_t v = 0;
+  if (p) memcpy(&v, p, 8);
+  return v;
+}
+
+int64_t anquic_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/* ---- OpenSSL QUIC TLS callback bridge (OpenSSL 3.5 API) --------------- */
+
+typedef struct AnqDispatch {
+  int function_id;
+  void (*function)(void);
+} AnqDispatch;
+
+#define ANQ_TLS_EV_SEND 0
+#define ANQ_TLS_EV_SECRET 1
+#define ANQ_TLS_EV_TPARAMS 2
+#define ANQ_TLS_EV_ALERT 3
+
+typedef struct AnqTlsEvent {
+  int32_t kind;
+  int32_t level;
+  int32_t dir;
+  int32_t code;
+  uint8_t *data;
+  size_t len;
+} AnqTlsEvent;
+
+typedef struct AnqTlsBridge {
+  void *ctx;
+  void *ssl;
+  AnqDispatch dispatch[7];
+  const uint8_t *rx_ptr[3];
+  size_t rx_len[3];
+  size_t rx_off[3];
+  int32_t rx_level;
+  int32_t tx_level;
+  AnqTlsEvent *events;
+  size_t ev_count;
+  size_t ev_cap;
+} AnqTlsBridge;
+
+static int anquic_ev_push(AnqTlsBridge *b, int32_t kind, int32_t level,
+                          int32_t dir, int32_t code, const void *data,
+                          size_t len) {
+  if (!b) return 0;
+  if (b->ev_count == b->ev_cap) {
+    size_t nc = b->ev_cap ? b->ev_cap * 2 : 16;
+    AnqTlsEvent *ne = (AnqTlsEvent *)realloc(b->events, nc * sizeof(*ne));
+    if (!ne) return 0;
+    b->events = ne;
+    b->ev_cap = nc;
+  }
+  uint8_t *copy = NULL;
+  if (len) {
+    copy = (uint8_t *)malloc(len ? len : 1);
+    if (!copy) return 0;
+    if (data) memcpy(copy, data, len);
+    else memset(copy, 0, len);
+  }
+  AnqTlsEvent *e = &b->events[b->ev_count++];
+  e->kind = kind;
+  e->level = level;
+  e->dir = dir;
+  e->code = code;
+  e->data = copy;
+  e->len = len;
+  return 1;
+}
+
+void *anquic_tls_new(void) {
+  AnqTlsBridge *b = (AnqTlsBridge *)calloc(1, sizeof(*b));
+  if (!b) return NULL;
+  for (int i = 0; i < 7; ++i) {
+    b->dispatch[i].function_id = 0;
+    b->dispatch[i].function = NULL;
+  }
+  return b;
+}
+
+void anquic_tls_free(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return;
+  for (size_t i = 0; i < b->ev_count; ++i) free(b->events[i].data);
+  free(b->events);
+  free(b);
+}
+
+void anquic_tls_set_ctx(void *vp, void *ctx) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (b) b->ctx = ctx;
+}
+
+void *anquic_tls_get_ctx(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  return b ? b->ctx : NULL;
+}
+
+void anquic_tls_set_ssl(void *vp, void *ssl) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (b) b->ssl = ssl;
+}
+
+void *anquic_tls_get_ssl(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  return b ? b->ssl : NULL;
+}
+
+void *anquic_tls_dispatch_ptr(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  return b ? (void *)&b->dispatch[0] : NULL;
+}
+
+int32_t anquic_dispatch_set_send(void *vp, void (*fn)(void)) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  b->dispatch[0].function_id = 2001;
+  b->dispatch[0].function = fn;
+  return 1;
+}
+
+int32_t anquic_dispatch_set_recv(void *vp, void (*fn)(void)) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  b->dispatch[1].function_id = 2002;
+  b->dispatch[1].function = fn;
+  return 1;
+}
+
+int32_t anquic_dispatch_set_release(void *vp, void (*fn)(void)) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  b->dispatch[2].function_id = 2003;
+  b->dispatch[2].function = fn;
+  return 1;
+}
+
+int32_t anquic_dispatch_set_secret(void *vp, void (*fn)(void)) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  b->dispatch[3].function_id = 2004;
+  b->dispatch[3].function = fn;
+  return 1;
+}
+
+int32_t anquic_dispatch_set_tp(void *vp, void (*fn)(void)) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  b->dispatch[4].function_id = 2005;
+  b->dispatch[4].function = fn;
+  return 1;
+}
+
+int32_t anquic_dispatch_set_alert(void *vp, void (*fn)(void)) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  b->dispatch[5].function_id = 2006;
+  b->dispatch[5].function = fn;
+  b->dispatch[6].function_id = 0;
+  b->dispatch[6].function = NULL;
+  return 1;
+}
+
+void anquic_tls_set_rx(void *vp, int32_t level, const uint8_t *data,
+                       int64_t len) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || level < 0 || level > 2) return;
+  b->rx_ptr[level] = data;
+  b->rx_len[level] = len > 0 ? (size_t)len : 0;
+  b->rx_off[level] = 0;
+}
+
+int64_t anquic_tls_rx_consumed(void *vp, int32_t level) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || level < 0 || level > 2) return 0;
+  return (int64_t)b->rx_off[level];
+}
+
+int32_t anquic_tls_rx_level(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  return b ? b->rx_level : 0;
+}
+
+int32_t anquic_cb_send(void *vp, const uint8_t *buf, int64_t len,
+                       void *consumed) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  if (!anquic_ev_push(b, ANQ_TLS_EV_SEND, b->tx_level, 0, 0, buf, len > 0 ? (size_t)len : 0))
+    return 0;
+  if (consumed) memcpy(consumed, &(size_t){(size_t)(len > 0 ? len : 0)}, sizeof(size_t));
+  return 1;
+}
+
+int32_t anquic_cb_recv(void *vp, void *buf_out, void *len_out) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  int lvl = b->rx_level;
+  if (lvl < 0) lvl = 0;
+  if (lvl > 2) lvl = 2;
+  const uint8_t *p = b->rx_ptr[lvl];
+  size_t rem = b->rx_len[lvl] > b->rx_off[lvl] ? b->rx_len[lvl] - b->rx_off[lvl] : 0;
+  if (p && rem) p += b->rx_off[lvl];
+  else p = NULL;
+  if (buf_out) memcpy(buf_out, &p, sizeof(p));
+  if (len_out) memcpy(len_out, &rem, sizeof(size_t));
+  return 1;
+}
+
+int32_t anquic_cb_release(void *vp, int64_t released) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  int lvl = b->rx_level;
+  if (lvl < 0) lvl = 0;
+  if (lvl > 2) lvl = 2;
+  size_t n = released > 0 ? (size_t)released : 0;
+  b->rx_off[lvl] += n;
+  if (b->rx_off[lvl] > b->rx_len[lvl]) b->rx_off[lvl] = b->rx_len[lvl];
+  return 1;
+}
+
+int32_t anquic_cb_secret(void *vp, uint32_t level, int32_t dir,
+                         const uint8_t *secret, int64_t len) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  /* OSSL levels: EARLY=1, HANDSHAKE=2, APPLICATION=3 -> QUIC 1, 2. */
+  int32_t qlvl = 0;
+  if (level == 2) qlvl = 1;
+  else if (level == 3) qlvl = 2;
+  else if (level == 1) qlvl = 0; /* 0-RTT handled at app level in this impl */
+  if (dir == 0) b->rx_level = qlvl;
+  else b->tx_level = qlvl;
+  return anquic_ev_push(b, ANQ_TLS_EV_SECRET, qlvl, dir, 0, secret,
+                        len > 0 ? (size_t)len : 0);
+}
+
+int32_t anquic_cb_tp(void *vp, const uint8_t *params, int64_t len) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  return anquic_ev_push(b, ANQ_TLS_EV_TPARAMS, 0, 0, 0, params,
+                        len > 0 ? (size_t)len : 0);
+}
+
+int32_t anquic_cb_alert(void *vp, uint32_t code) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  return anquic_ev_push(b, ANQ_TLS_EV_ALERT, 0, 0, (int32_t)code, NULL, 0);
+}
+
+int64_t anquic_tls_ev_count(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  return b ? (int64_t)b->ev_count : 0;
+}
+
+int64_t anquic_tls_ev_kind(void *vp, int64_t i) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || i < 0 || (size_t)i >= b->ev_count) return -1;
+  return b->events[i].kind;
+}
+
+int64_t anquic_tls_ev_level(void *vp, int64_t i) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || i < 0 || (size_t)i >= b->ev_count) return 0;
+  return b->events[i].level;
+}
+
+int64_t anquic_tls_ev_dir(void *vp, int64_t i) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || i < 0 || (size_t)i >= b->ev_count) return 0;
+  return b->events[i].dir;
+}
+
+int64_t anquic_tls_ev_code(void *vp, int64_t i) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || i < 0 || (size_t)i >= b->ev_count) return 0;
+  return b->events[i].code;
+}
+
+int64_t anquic_tls_ev_len(void *vp, int64_t i) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || i < 0 || (size_t)i >= b->ev_count) return 0;
+  return (int64_t)b->events[i].len;
+}
+
+int64_t anquic_tls_ev_copy(void *vp, int64_t i, uint8_t *dst, int64_t cap) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || i < 0 || (size_t)i >= b->ev_count) return -1;
+  AnqTlsEvent *e = &b->events[i];
+  if (cap < 0 || (size_t)cap < e->len) return -1;
+  if (e->len && dst) memcpy(dst, e->data, e->len);
+  return (int64_t)e->len;
+}
+
+void anquic_tls_ev_clear(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return;
+  for (size_t i = 0; i < b->ev_count; ++i) {
+    free(b->events[i].data);
+    b->events[i].data = NULL;
+    b->events[i].len = 0;
+  }
+  b->ev_count = 0;
+}

@@ -1,0 +1,9 @@
+(anl 1
+  (module anquic.main)
+
+  (fn main
+    (params) (ret u32) (effects io)
+    (println "anquic: QUIC v1 (RFC 9000/9001/9002) sans-IO protocol library in AnLang")
+    (println "API: conn_new/conn_recv/conn_send/conn_expiry/stream_read/stream_write/close")
+    (println "Crypto/TLS: OpenSSL 3.5 libssl/libcrypto via AnLang FFI (ffi/anquic_ossl.uvb)")
+    (return (const u32 0))))

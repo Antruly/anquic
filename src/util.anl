@@ -1,0 +1,635 @@
+(anl 1
+  (module anquic.util)
+
+  (type struct varint
+    (field ok bool)
+    (field val u64)
+    (field next u64)
+    (field len u64))
+
+  ;; ---- string byte readers ----
+
+  (fn rd_u8
+    (params (s string) (off u64))
+    (ret u8)
+    (effects)
+    (return (str.byte_at s off)))
+
+  (fn rd_u16_be
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (call rd_u8 s off)))
+    (let b (cast wrap u64 (call rd_u8 s (add off (const u64 1)))))
+    (return (bor (shl a (const u64 8)) b)))
+
+  (fn rd_u24_be
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (call rd_u8 s off)))
+    (let b (cast wrap u64 (call rd_u8 s (add off (const u64 1)))))
+    (let c (cast wrap u64 (call rd_u8 s (add off (const u64 2)))))
+    (return (bor (shl a (const u64 16))
+                 (bor (shl b (const u64 8)) c))))
+
+  (fn rd_u32_be
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (call rd_u8 s off)))
+    (let b (cast wrap u64 (call rd_u8 s (add off (const u64 1)))))
+    (let c (cast wrap u64 (call rd_u8 s (add off (const u64 2)))))
+    (let d (cast wrap u64 (call rd_u8 s (add off (const u64 3)))))
+    (return (bor (shl a (const u64 24))
+                 (bor (shl b (const u64 16))
+                      (bor (shl c (const u64 8)) d)))))
+
+  (fn rd_u64_be
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let hi (call rd_u32_be s off))
+    (let lo (call rd_u32_be s (add off (const u64 4))))
+    (return (bor (shl hi (const u64 32)) lo)))
+
+  ;; ---- QUIC variable-length integers ----
+
+  (fn varint_len
+    (params (v u64))
+    (ret u64)
+    (effects)
+    (if (lt v (const u64 64)) (do (return (const u64 1))) (do))
+    (if (lt v (const u64 16384)) (do (return (const u64 2))) (do))
+    (if (lt v (const u64 1073741824)) (do (return (const u64 4))) (do))
+    (return (const u64 8)))
+
+  (fn varint_get
+    (params (s string) (off u64) (end u64))
+    (ret varint)
+    (effects)
+    (let n (str.len s))
+    (if (gt end n) (do (set end n)) (do))
+    (if (ge off end)
+      (do (return (make varint (field ok (const bool false)) (field val (const u64 0))
+                        (field next off) (field len (const u64 0)))))
+      (do))
+    (let b0 (cast wrap u64 (call rd_u8 s off)))
+    (let pfx (shr b0 (const u64 6)))
+    (let base (band b0 (const u64 63)))
+    (if (eq pfx (const u64 0))
+      (do (return (make varint (field ok (const bool true)) (field val base)
+                        (field next (add off (const u64 1))) (field len (const u64 1)))))
+      (do))
+    (if (eq pfx (const u64 1))
+      (do
+        (if (lt (sub end off) (const u64 2))
+          (do (return (make varint (field ok (const bool false)) (field val (const u64 0))
+                            (field next off) (field len (const u64 0)))))
+          (do))
+        (let v2 (bor (shl base (const u64 8))
+                     (cast wrap u64 (call rd_u8 s (add off (const u64 1))))))
+        (return (make varint (field ok (const bool true)) (field val v2)
+                      (field next (add off (const u64 2))) (field len (const u64 2)))))
+      (do))
+    (if (eq pfx (const u64 2))
+      (do
+        (if (lt (sub end off) (const u64 4))
+          (do (return (make varint (field ok (const bool false)) (field val (const u64 0))
+                            (field next off) (field len (const u64 0)))))
+          (do))
+        (let v4 (bor (shl base (const u64 24))
+                     (call rd_u24_be s (add off (const u64 1)))))
+        (return (make varint (field ok (const bool true)) (field val v4)
+                      (field next (add off (const u64 4))) (field len (const u64 4)))))
+      (do))
+    (if (lt (sub end off) (const u64 8))
+      (do (return (make varint (field ok (const bool false)) (field val (const u64 0))
+                        (field next off) (field len (const u64 0)))))
+      (do))
+    (let v8 (bor (shl base (const u64 56))
+                 (bor (shl (call rd_u24_be s (add off (const u64 1))) (const u64 32))
+                      (call rd_u32_be s (add off (const u64 4))))))
+    (return (make varint (field ok (const bool true)) (field val v8)
+                  (field next (add off (const u64 8))) (field len (const u64 8)))))
+
+  (fn varint_put_buf
+    (params (h i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (if (lt v (const u64 64))
+      (do
+        (let w1 (bytes.append_u8 h (cast wrap u32 v)))
+        (return (const unit)))
+      (do))
+    (if (lt v (const u64 16384))
+      (do
+        (let a2 (bytes.append_u8 h (cast wrap u32 (bor (band (shr v (const u64 8)) (const u64 63)) (const u64 64)))))
+        (let b2 (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+        (return (const unit)))
+      (do))
+    (if (lt v (const u64 1073741824))
+      (do
+        (let a4 (bytes.append_u8 h (cast wrap u32 (bor (band (shr v (const u64 24)) (const u64 63)) (const u64 128)))))
+        (let b4 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+        (let c4 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+        (let d4 (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+        (return (const unit)))
+      (do))
+    (let a8 (bytes.append_u8 h (cast wrap u32 (bor (band (shr v (const u64 56)) (const u64 63)) (const u64 192)))))
+    (let b8 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 48)) (const u64 255)))))
+    (let c8 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 40)) (const u64 255)))))
+    (let d8 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 32)) (const u64 255)))))
+    (let e8 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 24)) (const u64 255)))))
+    (let f8 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let g8 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let i8 (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+    (return (const unit)))
+
+  (fn varint_encode
+    (params (v u64))
+    (ret string)
+    (effects alloc)
+    (let h (bytes.new (const u64 8)))
+    (call varint_put_buf h v)
+    (return (bytes.take_string h)))
+
+  (fn be_u16_put_buf
+    (params (h i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let a (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let b (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+    (return (const unit)))
+
+  (fn be_u24_put_buf
+    (params (h i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let a (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let b (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let c (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+    (return (const unit)))
+
+  (fn be_u32_put_buf
+    (params (h i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let a (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 24)) (const u64 255)))))
+    (let b (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let c (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let d (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+    (return (const unit)))
+
+  (fn be_u64_put_buf
+    (params (h i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let a (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 56)) (const u64 255)))))
+    (let b (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 48)) (const u64 255)))))
+    (let c (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 40)) (const u64 255)))))
+    (let d (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 32)) (const u64 255)))))
+    (let e (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 24)) (const u64 255)))))
+    (let f (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let g (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let i (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+    (return (const unit)))
+
+  ;; ---- byte buffer (AnLang `bytes` handle) helpers via FFI bridge ----
+
+  (fn buf_new
+    (params (n u64))
+    (ret i64)
+    (effects io alloc)
+    (let h (bytes.new n))
+    (let z (unsafe (call.extern anquicossl buf_zero h (const i64 0) (cast wrap i64 n))))
+    (let sl (unsafe (call.extern anquicossl buf_set_len h (cast wrap i64 n))))
+    (return h))
+
+  (fn buf_out
+    (params (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (let h (bytes.new cap))
+    (let sl (unsafe (call.extern anquicossl buf_set_len h (const i64 0))))
+    (return h))
+
+  (fn b_len
+    (params (h i64))
+    (ret u64)
+    (effects io alloc)
+    (return (bytes.len h)))
+
+  (fn b_set_len
+    (params (h i64) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_set_len h (cast wrap i64 n))))
+    (return (ne r (const i32 0))))
+
+  (fn b_reserve
+    (params (h i64) (n u64))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.reserve h n)))
+
+  (fn b_truncate
+    (params (h i64) (n u64))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.truncate h n)))
+
+  (fn b_append_u8
+    (params (h i64) (v u8))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.append_u8 h (cast wrap u32 v))))
+
+  (fn b_append_str
+    (params (h i64) (s string))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.append_str h s)))
+
+  ;; Write raw bytes from a C pointer into bytes handle h at offset off.
+  ;; The buffer capacity must already cover off + n.
+  (fn b_write_ptr
+    (params (h i64) (off u64) (src (ptr unit)) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_write h (cast wrap i64 off) src (cast wrap i64 n))))
+    (return (ne r (const i32 0))))
+
+  (fn b_read_ptr
+    (params (h i64) (off u64) (dst (ptr unit)) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_read h (cast wrap i64 off) dst (cast wrap i64 n))))
+    (return (ne r (const i32 0))))
+
+  (fn b_ptr_at
+    (params (h i64) (off u64))
+    (ret (ptr unit))
+    (effects io alloc)
+    (return (unsafe (call.extern anquicossl buf_ptr h (cast wrap i64 off)))))
+
+  (fn b_zero
+    (params (h i64) (off u64) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_zero h (cast wrap i64 off) (cast wrap i64 n))))
+    (return (ne r (const i32 0))))
+
+  (fn b_get_u8
+    (params (h i64) (off u64))
+    (ret u8)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_get_u8 h (cast wrap i64 off))))
+    (return (cast wrap u8 r)))
+
+  (fn b_set_u8
+    (params (h i64) (off u64) (v u8))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_set_u8 h (cast wrap i64 off) (cast wrap i32 v))))
+    (return (ne r (const i32 0))))
+
+  (fn b_get_u32
+    (params (h i64) (off u64))
+    (ret u32)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_get_u32 h (cast wrap i64 off))))
+    (return (cast wrap u32 r)))
+
+  (fn b_set_u32
+    (params (h i64) (off u64) (v u32))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_set_u32 h (cast wrap i64 off) (cast wrap i32 v))))
+    (return (ne r (const i32 0))))
+
+  (fn b_get_u64
+    (params (h i64) (off u64))
+    (ret u64)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_get_u64 h (cast wrap i64 off))))
+    (return (cast wrap u64 r)))
+
+  (fn b_set_u64
+    (params (h i64) (off u64) (v u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_set_u64 h (cast wrap i64 off) (cast wrap i64 v))))
+    (return (ne r (const i32 0))))
+
+  (fn b_get_i64
+    (params (h i64) (off u64))
+    (ret i64)
+    (effects io alloc)
+    (return (unsafe (call.extern anquicossl buf_get_u64 h (cast wrap i64 off)))))
+
+  (fn b_set_i64
+    (params (h i64) (off u64) (v i64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_set_u64 h (cast wrap i64 off) v)))
+    (return (ne r (const i32 0))))
+
+  (fn b_as_string
+    (params (h i64) (start u64) (len u64))
+    (ret string)
+    (effects alloc)
+    (return (bytes.as_string h start len)))
+
+  (fn b_slice_to_string
+    (params (h i64) (start u64) (len u64))
+    (ret string)
+    (effects alloc)
+    (return (bytes.slice_to_string h start len)))
+
+  (fn b_take_string
+    (params (h i64))
+    (ret string)
+    (effects alloc)
+    (return (bytes.take_string h)))
+
+  (fn b_append_ptr
+    (params (h i64) (src (ptr unit)) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let cur (bytes.len h))
+    (let need (add cur n))
+    (let okr (bytes.reserve h need))
+    (let w (unsafe (call.extern anquicossl buf_write h (cast wrap i64 cur) src (cast wrap i64 n))))
+    (let sl (unsafe (call.extern anquicossl buf_set_len h (cast wrap i64 need))))
+    (return (and okr (and (ne w (const i32 0)) (ne sl (const i32 0))))))
+
+  (fn b_append_bytes
+    (params (dst i64) (src i64) (src_off u64) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let cur (bytes.len dst))
+    (let need (add cur n))
+    (let okr (bytes.reserve dst need))
+    (if (not okr) (do (return (const bool false))) (do))
+    (let p (unsafe (call.extern anquicossl buf_ptr src (cast wrap i64 src_off))))
+    (let w (unsafe (call.extern anquicossl buf_write dst (cast wrap i64 cur) p (cast wrap i64 n))))
+    (let sl (unsafe (call.extern anquicossl buf_set_len dst (cast wrap i64 need))))
+    (return (and (ne w (const i32 0)) (ne sl (const i32 0)))))
+
+  (fn b_compact
+    (params (h i64) (off u64))
+    (ret unit)
+    (effects alloc)
+    (let n (bytes.len h))
+    (if (ge off n) (do
+      (let t0 (bytes.truncate h (const u64 0)))
+      (return (const unit))) (do))
+    (if (eq off (const u64 0)) (do (return (const unit))) (do))
+    (let rem (sub n off))
+    (let mv (bytes.copy_within h (const u64 0) off rem))
+    (let t1 (bytes.truncate h rem))
+    (return (const unit)))
+
+  ;; ---- misc numeric helpers ----
+
+  (fn min_u64
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects)
+    (return (select (lt a b) a b)))
+
+  (fn max_u64
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects)
+    (return (select (gt a b) a b)))
+
+  (fn div_floor_u64
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects alloc)
+    (if (eq b (const u64 0)) (do (return (const u64 0))) (do))
+    (return (match (div a b) (ok v) v (err) (const u64 0))))
+
+  (fn rem_u64
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects alloc)
+    (if (eq b (const u64 0)) (do (return (const u64 0))) (do))
+    (return (match (rem a b) (ok v) v (err) (const u64 0))))
+
+  (fn rd_u16_le
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (call rd_u8 s off)))
+    (let b (cast wrap u64 (call rd_u8 s (add off (const u64 1)))))
+    (return (bor a (shl b (const u64 8)))))
+
+  (fn rd_u32_le
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (call rd_u8 s off)))
+    (let b (cast wrap u64 (call rd_u8 s (add off (const u64 1)))))
+    (let c (cast wrap u64 (call rd_u8 s (add off (const u64 2)))))
+    (let d (cast wrap u64 (call rd_u8 s (add off (const u64 3)))))
+    (return (bor a (bor (shl b (const u64 8))
+                        (bor (shl c (const u64 16))
+                             (shl d (const u64 24)))))))
+
+  (fn rd_u64_le
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (call rd_u8 s off)))
+    (let b (cast wrap u64 (call rd_u8 s (add off (const u64 1)))))
+    (let c (cast wrap u64 (call rd_u8 s (add off (const u64 2)))))
+    (let d (cast wrap u64 (call rd_u8 s (add off (const u64 3)))))
+    (let e (cast wrap u64 (call rd_u8 s (add off (const u64 4)))))
+    (let f (cast wrap u64 (call rd_u8 s (add off (const u64 5)))))
+    (let g (cast wrap u64 (call rd_u8 s (add off (const u64 6)))))
+    (let h (cast wrap u64 (call rd_u8 s (add off (const u64 7)))))
+    (return (bor a (bor (shl b (const u64 8))
+                        (bor (shl c (const u64 16))
+                             (bor (shl d (const u64 24))
+                                  (bor (shl e (const u64 32))
+                                       (bor (shl f (const u64 40))
+                                            (bor (shl g (const u64 48))
+                                                 (shl h (const u64 56)))))))))))
+
+  (fn str_eq_slice
+    (params (s string) (off u64) (lit string))
+    (ret bool)
+    (effects alloc)
+    (let n (str.len lit))
+    (if (gt (add off n) (str.len s)) (do (return (const bool false))) (do))
+    (if (eq n (const u64 0)) (do (return (const bool true))) (do))
+    (return (str.eq (str.slice s off n) lit)))
+
+  (fn copy_string_handle
+    (params (h i64))
+    (ret string)
+    (effects alloc)
+    (let n (bytes.len h))
+    (return (bytes.slice_to_string h (const u64 0) n)))
+
+  ;; ---- hex / string <-> bytes handle helpers ----
+
+  (fn buf_from_string
+    (params (s string))
+    (ret i64)
+    (effects io alloc)
+    (let n (str.len s))
+    (let h (call buf_out n))
+    (let ok (bytes.append_str h s))
+    (return h))
+
+  (fn hex_nibble
+    (params (c u8))
+    (ret u64)
+    (effects)
+    (let v (cast wrap u64 c))
+    (if (and (ge v (const u64 48)) (le v (const u64 57)))
+      (do (return (sub v (const u64 48))))
+      (do))
+    (if (and (ge v (const u64 97)) (le v (const u64 102)))
+      (do (return (add (sub v (const u64 97)) (const u64 10))))
+      (do))
+    (if (and (ge v (const u64 65)) (le v (const u64 70)))
+      (do (return (add (sub v (const u64 65)) (const u64 10))))
+      (do))
+    (return (const u64 255)))
+
+  (fn buf_from_hex
+    (params (s string))
+    (ret i64)
+    (effects io alloc)
+    (let n (str.len s))
+    (let nl (call div_floor_u64 n (const u64 2)))
+    (let h (call buf_out n))
+    (let i (const u64 0))
+    (while (lt i nl)
+      (do
+        (let hi (call hex_nibble (call rd_u8 s (mul i (const u64 2)))))
+        (let lo (call hex_nibble (call rd_u8 s (add (mul i (const u64 2)) (const u64 1)))))
+        (let by (bor (shl hi (const u64 4)) lo))
+        (let ok (bytes.append_u8 h (cast wrap u32 by)))
+        (set i (add i (const u64 1)))))
+    (return h))
+
+  (fn hex_char
+    (params (v u64))
+    (ret u8)
+    (effects)
+    (if (lt v (const u64 10))
+      (do (return (cast wrap u8 (add v (const u64 48)))))
+      (do))
+    (return (cast wrap u8 (add v (const u64 87)))))
+
+  (fn hex_encode_buf
+    (params (h i64) (off u64) (len u64))
+    (ret string)
+    (effects io alloc)
+    (let out (call buf_out (mul len (const u64 2))))
+    (let i (const u64 0))
+    (while (lt i len)
+      (do
+        (let by (cast wrap u64 (call b_get_u8 h (add off i))))
+        (let a (bytes.append_u8 out (cast wrap u32 (call hex_char (shr by (const u64 4))))))
+        (let b (bytes.append_u8 out (cast wrap u32 (call hex_char (band by (const u64 15))))))
+        (set i (add i (const u64 1)))))
+    (return (call b_take_string out)))
+
+  (fn hex_encode_str
+    (params (s string))
+    (ret string)
+    (effects io alloc)
+    (let h (call buf_from_string s))
+    (let n (str.len s))
+    (let out (call hex_encode_buf h (const u64 0) n))
+    (bytes.free h)
+    (return out))
+
+
+
+  (fn b_append_zeros
+    (params (h i64) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let cur (bytes.len h))
+    (let need (add cur n))
+    (let okr (bytes.reserve h need))
+    (if (not okr) (do (return (const bool false))) (do))
+    (let z (unsafe (call.extern anquicossl buf_zero h (cast wrap i64 cur) (cast wrap i64 n))))
+    (let sl (unsafe (call.extern anquicossl buf_set_len h (cast wrap i64 need))))
+    (return (and (ne z (const i32 0)) (ne sl (const i32 0)))))
+
+  (fn buf_from_hex_padded
+    (params (hex string) (total u64))
+    (ret i64)
+    (effects io alloc)
+    (let h (call buf_from_hex hex))
+    (let n (bytes.len h))
+    (if (lt n total)
+      (do
+        (let z (call b_append_zeros h (sub total n))))
+      (do))
+    (return h))
+
+
+  (fn ffi_null
+    (params)
+    (ret (ptr unit))
+    (effects io alloc)
+    (return (unsafe (call.extern anquicossl null_ptr))))
+
+  (fn ffi_ptr_i64
+    (params (p (ptr unit)))
+    (ret i64)
+    (effects io alloc)
+    (return (unsafe (call.extern anquicossl ptr_to_i64 p))))
+
+  (fn ffi_i64_ptr
+    (params (v i64))
+    (ret (ptr unit))
+    (effects io alloc)
+    (return (unsafe (call.extern anquicossl i64_to_ptr v))))
+
+  (fn buf_cstr
+    (params (s string))
+    (ret i64)
+    (effects io alloc)
+    (let h (call buf_out (add (str.len s) (const u64 1))))
+    (let ok (bytes.append_str h s))
+    (let ok2 (bytes.append_u8 h (const u32 0)))
+    (return h))
+
+
+  (fn b_copy_from
+    (params (dst i64) (doff u64) (src i64) (soff u64) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let r (unsafe (call.extern anquicossl buf_copy dst (cast wrap i64 doff) src (cast wrap i64 soff) (cast wrap i64 n))))
+    (return (ne r (const i32 0))))
+
+  (fn b_ensure_len
+    (params (h i64) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let cur (bytes.len h))
+    (if (ge cur n) (do (return (const bool true))) (do))
+    (let okr (bytes.reserve h n))
+    (if (not okr) (do (return (const bool false))) (do))
+    (let z (call b_zero h cur (sub n cur)))
+    (let sl (call b_set_len h n))
+    (return (and z sl)))
+
+  (fn b_move_within
+    (params (h i64) (dst u64) (src u64) (n u64))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.copy_within h dst src n)))
+
+)

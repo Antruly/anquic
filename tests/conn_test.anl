@@ -1,0 +1,217 @@
+(anl 1
+  (module anquic.tests.conn)
+
+  (import "../src/conn.anl"
+    (only conn_new config_client config_server conn_recv conn_send conn_expiry
+          conn_handshake_complete conn_handshake_confirmed conn_is_closed conn_is_closing
+          conn_error_code conn_event_pop conn_local_cid conn_peer_cid stream_write
+          stream_read stream_fin conn_close_app close conn_free conn_config conn_event
+          conn_tx_key_update conn_path_challenge conn_peer_params))
+
+  (fn chk
+    (params (name string) (ok bool))
+    (ret unit)
+    (effects io abort)
+    (if ok
+      (do (print "PASS ") (println name))
+      (do (print "FAIL ") (println name) (abort)))
+    (return (const unit)))
+
+  (fn pump
+    (params (from i64) (to i64) (now u64))
+    (ret u64)
+    (effects io alloc)
+    (let sent (const u64 0))
+    (let guard (const bool true))
+    (while guard
+      (do
+        (let d (call conn_send from now))
+        (if (gt (str.len d) (const u64 0))
+          (do
+            (set sent (add sent (const u64 1)))
+            (let er (call conn_recv to d (const u64 0) (str.len d) now))
+            (if (ne er (const u64 0))
+              (do
+                (print "pump recv err ") (println er)
+                (set guard (const bool false)))
+              (do)))
+          (do (set guard (const bool false))))))
+    (return sent))
+
+  (fn pump_drop_nth
+    (params (from i64) (to i64) (now u64) (dropn u64))
+    (ret u64)
+    (effects io alloc)
+    (let sent (const u64 0))
+    (let guard (const bool true))
+    (while guard
+      (do
+        (let d (call conn_send from now))
+        (if (gt (str.len d) (const u64 0))
+          (do
+            (set sent (add sent (const u64 1)))
+            (if (ne sent dropn)
+              (do (let er (call conn_recv to d (const u64 0) (str.len d) now)))
+              (do)))
+          (do (set guard (const bool false))))))
+    (return sent))
+
+  (fn make_pair
+    (params (now u64))
+    (ret string)
+    (effects io alloc)
+    (return ""))
+
+  (fn test_handshake_streams
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (call chk "conn_new handles" (and (ne hc (const i64 0)) (ne hs (const i64 0))))
+    (call chk "local cid nonempty" (gt (str.len (call conn_local_cid hc)) (const u64 0)))
+    (let i (const u64 0))
+    (while (and (lt i (const u64 30)) (not (and (call conn_handshake_complete hc) (call conn_handshake_complete hs))))
+      (do
+        (let a (call pump hc hs now))
+        (let b (call pump hs hc now))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (call chk "client handshake complete" (call conn_handshake_complete hc))
+    (call chk "server handshake complete" (call conn_handshake_complete hs))
+    (let p1 (call pump hc hs now))
+    (let p2 (call pump hs hc now))
+    (call chk "client handshake confirmed" (call conn_handshake_confirmed hc))
+    ;; peer params parsed
+    (let pp (call conn_peer_params hc))
+    (call chk "peer params max data" (eq (get pp initial_max_data) (const u64 16777216)))
+    (drop pp)
+    ;; client sends 5000 bytes on stream 0
+    (let big (str.repeat "abcdefghij" (const u64 500)))
+    (let wok (call stream_write hc (const u64 0) big (const bool true)))
+    (call chk "stream_write" wok)
+    (let total (const u64 0))
+    (let rounds (const u64 0))
+    (while (and (lt rounds (const u64 60)) (lt total (const u64 5000)))
+      (do
+        (let a1 (call pump hc hs now))
+        (let a2 (call pump hs hc now))
+        (let chunk (call stream_read hs (const u64 0) (const u64 1024)))
+        (if (gt (str.len chunk) (const u64 0))
+          (do (set total (add total (str.len chunk))))
+          (do))
+        (set now (add now (const u64 1000000)))
+        (set rounds (add rounds (const u64 1)))))
+    (call chk "5000 byte stream transfer" (eq total (const u64 5000)))
+    (call chk "server fin" (call stream_fin hs (const u64 0)))
+    ;; server replies 1500 bytes
+    (let big2 (str.repeat "0123456789" (const u64 150)))
+    (let wok2 (call stream_write hs (const u64 0) big2 (const bool true)))
+    (let total2 (const u64 0))
+    (let rounds2 (const u64 0))
+    (while (and (lt rounds2 (const u64 60)) (lt total2 (const u64 1500)))
+      (do
+        (let b1 (call pump hs hc now))
+        (let b2 (call pump hc hs now))
+        (let chunk2 (call stream_read hc (const u64 0) (const u64 1024)))
+        (if (gt (str.len chunk2) (const u64 0))
+          (do (set total2 (add total2 (str.len chunk2))))
+          (do))
+        (set now (add now (const u64 1000000)))
+        (set rounds2 (add rounds2 (const u64 1)))))
+    (call chk "1500 byte reply" (eq total2 (const u64 1500)))
+    (call chk "client fin" (call stream_fin hc (const u64 0)))
+    ;; invalid stream writes: client cannot write on server-initiated uni stream id 3
+    (call chk "invalid uni write rejected" (not (call stream_write hc (const u64 3) "x" (const bool false))))
+    ;; events: drain and verify handshake events were present
+    (let ev_handshake (const bool false))
+    (let g1 (const bool true))
+    (while g1
+      (do
+        (let ev (call conn_event_pop hc))
+        (if (get ev has)
+          (do (if (eq (get ev kind) (const u64 1)) (do (set ev_handshake (const bool true))) (do)))
+          (do (set g1 (const bool false))))
+        (drop ev)))
+    (call chk "handshake event" ev_handshake)
+    (call chk "no error" (and (eq (call conn_error_code hc) (const u64 0))
+                              (eq (call conn_error_code hs) (const u64 0))))
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
+  (fn test_loss_recovery
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 5000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let i (const u64 0))
+    (while (and (lt i (const u64 30)) (not (and (call conn_handshake_complete hc) (call conn_handshake_complete hs))))
+      (do
+        (let a (call pump hc hs now))
+        (let b (call pump hs hc now))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (let p1 (call pump hc hs now))
+    (let p2 (call pump hs hc now))
+    ;; send 3000 bytes and drop the 2nd datagram from client
+    (let big (str.repeat "abcdefghij" (const u64 300)))
+    (let wok (call stream_write hc (const u64 0) big (const bool true)))
+    (let s1 (call pump_drop_nth hc hs now (const u64 2)))
+    (let r1 (call pump hs hc now))
+    (let r2 (call pump hc hs now))
+    (set now (add now (const u64 2000000000)))
+    (let j (const u64 0))
+    (let total (const u64 0))
+    (while (lt j (const u64 30))
+      (do
+        (let a2 (call pump hc hs now))
+        (let b2 (call pump hs hc now))
+        (let chunk (call stream_read hs (const u64 0) (const u64 4096)))
+        (if (gt (str.len chunk) (const u64 0))
+          (do (set total (add total (str.len chunk))))
+          (do))
+        (set now (add now (const u64 1000000)))
+        (set j (add j (const u64 1)))))
+    (call chk "loss recovery delivers all bytes" (eq total (const u64 3000)))
+    (call chk "loss recovery fin" (call stream_fin hs (const u64 0)))
+    (call chk "loss recovery no error" (eq (call conn_error_code hc) (const u64 0)))
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
+  (fn test_close_draining
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 9000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let i (const u64 0))
+    (while (and (lt i (const u64 30)) (not (and (call conn_handshake_complete hc) (call conn_handshake_complete hs))))
+      (do
+        (let a (call pump hc hs now))
+        (let b (call pump hs hc now))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (let p1 (call pump hc hs now))
+    (let p2 (call pump hs hc now))
+    (call conn_close_app hc (const u64 42))
+    (let s1 (call pump hc hs now))
+    (call chk "peer draining after close" (call conn_is_closing hs))
+    (call chk "peer close error code" (eq (call conn_error_code hs) (const u64 42)))
+    (let big_now (add now (const u64 5000000000)))
+    (let d1 (call conn_send hs big_now))
+    (let d2 (call conn_send hc big_now))
+    (call chk "draining expires" (call conn_is_closed hs))
+    (call chk "closing expires" (call conn_is_closed hc))
+    (call chk "expiry zero when closed" (eq (call conn_expiry hc) (const u64 0)))
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
+  (fn main
+    (params) (ret u32) (effects io alloc abort)
+    (call test_handshake_streams)
+    (call test_loss_recovery)
+    (call test_close_draining)
+    (print "ALL CONNECTION TESTS PASSED")
+    (println "")
+    (return (const u32 0))))

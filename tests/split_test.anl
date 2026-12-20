@@ -1,0 +1,155 @@
+(anl 1
+  (module anquic.tests.split)
+
+  (import "../src/conn.anl"
+    (only conn_new config_client config_server conn_recv conn_send
+          conn_handshake_complete conn_error_code stream_write stream_read
+          stream_fin conn_config))
+  (import "../src/util.anl" (only rd_u32_be buf_out min_u64))
+
+  (type struct split_res
+    (field buf string)
+    (field count u64))
+
+  (fn chk
+    (params (name string) (ok bool))
+    (ret unit)
+    (effects io abort)
+    (if ok
+      (do (print "PASS ") (println name))
+      (do (print "FAIL ") (println name) (abort)))
+    (return (const unit)))
+
+  (fn u32be_str
+    (params (v u64))
+    (ret string)
+    (effects io alloc)
+    (let h (bytes.new (const u64 4)))
+    (let b0 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 24)) (const u64 255)))))
+    (let b1 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let b2 (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let b3 (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+    (return (bytes.take_string h)))
+
+  ;; Append a chunk to a length-prefixed framing buffer and deliver every
+  ;; complete datagram to conn_recv.  This makes delivery independent of how
+  ;; the framed byte stream is split across calls.
+  (fn feed_chunk
+    (params (h i64) (old string) (chunk string) (now u64))
+    (ret split_res)
+    (effects io alloc)
+    (let buf (str.concat old chunk))
+    (let n (str.len buf))
+    (let off (const u64 0))
+    (let cnt (const u64 0))
+    (let go (const bool true))
+    (while go
+      (do
+        (if (lt (sub n off) (const u64 4))
+          (do (set go (const bool false)))
+          (do
+            (let dl (call rd_u32_be buf off))
+            (if (lt (sub n off) (add (const u64 4) dl))
+              (do (set go (const bool false)))
+              (do
+                (let dg (str.slice buf (add off (const u64 4)) dl))
+                (let er (call conn_recv h dg (const u64 0) dl now))
+                (if (ne er (const u64 0))
+                  (do (print "recv_err ") (println er) (set go (const bool false)))
+                  (do
+                    (set cnt (add cnt (const u64 1)))
+                    (set off (add off (add (const u64 4) dl)))))))))))
+    (let rest (if (lt off n) (str.slice buf off (sub n off)) ""))
+    (return (make split_res (field buf rest) (field count cnt))))
+
+  (fn pump_split_c2s
+    (params (from i64) (to i64) (buf string) (now u64) (chunk_sz u64))
+    (ret split_res)
+    (effects io alloc)
+    (let buf2 buf)
+    (let sent (const u64 0))
+    (let guard (const bool true))
+    (while guard
+      (do
+        (let d (call conn_send from now))
+        (if (gt (str.len d) (const u64 0))
+          (do
+            (set sent (add sent (const u64 1)))
+            (let framed (str.concat (call u32be_str (str.len d)) d))
+            (let pos (const u64 0))
+            (let flen (str.len framed))
+            (while (lt pos flen)
+              (do
+                (let take (call min_u64 chunk_sz (sub flen pos)))
+                (let piece (str.slice framed pos take))
+                (let rr (call feed_chunk to buf2 piece now))
+                (set buf2 (get rr buf))
+                (drop rr)
+                (set pos (add pos take)))))
+          (do (set guard (const bool false))))))
+    (return (make split_res (field buf buf2) (field count sent))))
+
+  (fn pump_plain
+    (params (from i64) (to i64) (now u64))
+    (ret u64)
+    (effects io alloc)
+    (let sent (const u64 0))
+    (let guard (const bool true))
+    (while guard
+      (do
+        (let d (call conn_send from now))
+        (if (gt (str.len d) (const u64 0))
+          (do
+            (set sent (add sent (const u64 1)))
+            (let er (call conn_recv to d (const u64 0) (str.len d) now)))
+          (do (set guard (const bool false))))))
+    (return sent))
+
+  (fn run_split
+    (params (chunk_sz u64))
+    (ret bool)
+    (effects io alloc)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let sbuf "")
+    (let i (const u64 0))
+    (while (and (lt i (const u64 40)) (not (and (call conn_handshake_complete hc) (call conn_handshake_complete hs))))
+      (do
+        (let r1 (call pump_split_c2s hc hs sbuf now chunk_sz))
+        (set sbuf (get r1 buf))
+        (drop r1)
+        (let r2 (call pump_plain hs hc now))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (let p1 (call pump_split_c2s hc hs sbuf now chunk_sz))
+    (set sbuf (get p1 buf))
+    (drop p1)
+    (let p2 (call pump_plain hs hc now))
+    (let wok (call stream_write hc (const u64 0) "split-invariance-payload" (const bool true)))
+    (let total (const u64 0))
+    (let j (const u64 0))
+    (while (and (lt j (const u64 40)) (lt total (const u64 24)))
+      (do
+        (let r3 (call pump_split_c2s hc hs sbuf now chunk_sz))
+        (set sbuf (get r3 buf))
+        (drop r3)
+        (let r4 (call pump_plain hs hc now))
+        (let got (call stream_read hs (const u64 0) (const u64 128)))
+        (set total (add total (str.len got)))
+        (set now (add now (const u64 1000000)))
+        (set j (add j (const u64 1)))))
+    (let okall (and (call conn_handshake_complete hc)
+                    (and (call conn_handshake_complete hs)
+                         (and (eq total (const u64 24))
+                              (and (call stream_fin hs (const u64 0))
+                                   (eq (call conn_error_code hc) (const u64 0)))))))
+    (return okall))
+
+  (fn main
+    (params) (ret u32) (effects io alloc abort)
+    (call chk "split byte-by-byte framing" (call run_split (const u64 1)))
+    (call chk "split 7-byte framing" (call run_split (const u64 7)))
+    (print "ALL SPLIT TESTS PASSED")
+    (println "")
+    (return (const u32 0))))

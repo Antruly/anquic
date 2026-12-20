@@ -1,0 +1,672 @@
+(anl
+  1
+  (module anquic.tests.logic)
+  (import
+    "../src/const.anl"
+    (only
+      quic_v1
+      cipher_aes128
+      err_frame_encoding
+      err_protocol_violation
+      err_too_many_ack_ranges
+      err_transport_parameter
+      err_flow_control
+      err_final_size
+      err_stream_state
+      err_stream_limit))
+  (import
+    "../src/util.anl"
+    (only
+      varint_get
+      varint_put_buf
+      varint_encode
+      varint_len
+      buf_new
+      buf_out
+      buf_from_string
+      buf_from_hex
+      buf_from_hex_padded
+      b_take_string
+      b_slice_to_string
+      b_len
+      b_set_len
+      b_append_u8
+      b_append_str
+      b_get_u64
+      b_set_u64
+      hex_encode_buf
+      hex_encode_str
+      rd_u8))
+  (import
+    "../src/wire.anl"
+    (only
+      decode_pn
+      pn_encode_len
+      pn_encode_len
+      decode_pn
+      tp_decode
+      tp_encode_local
+      tp_result
+      tp_default
+      peer_params
+      vn_build
+      vn_contains_version))
+  (import
+    "../src/frame.anl"
+    (only
+      frame_parse
+      frame_info
+      frame_allowed
+      frame_ack_eliciting
+      frame_put_padding
+      frame_put_ping
+      frame_put_ack_header
+      frame_put_ack_range
+      frame_put_ack_single frame_put_ack_ecn
+      frame_put_reset_stream
+      frame_put_stop_sending
+      frame_put_crypto
+      frame_put_new_token
+      frame_put_stream
+      frame_put_max_data
+      frame_put_max_stream_data
+      frame_put_max_streams
+      frame_put_data_blocked
+      frame_put_stream_data_blocked
+      frame_put_streams_blocked
+      frame_put_new_connection_id
+      frame_put_retire_connection_id
+      frame_put_path_challenge
+      frame_put_path_response
+      frame_put_connection_close
+      frame_put_handshake_done))
+  (import
+    "../src/stream.anl"
+    (only
+      stream_slots_new
+      stream_alloc
+      stream_recv_chunk
+      stream_append_send
+      stream_read_data
+      stream_find
+      s_send_len
+      s_send_h
+      s_recv_contig
+      s_recv_max
+      s_recv_fin
+      s_recv_reset
+      recv_res))
+  (import "../src/interval.anl" (only iv_add iv_contig iv_new iv_res))
+  (fn
+    chk
+    (params (name string) (ok bool))
+    (ret unit)
+    (effects io abort)
+    (if ok (do (print "PASS ") (println name)) (do (print "FAIL ") (println name) (abort)))
+    (return (const unit)))
+  (fn hexs
+    (params (hx string))
+    (ret string)
+    (effects io alloc)
+    (let bh (call buf_from_hex hx))
+    (return (call b_take_string bh)))
+
+  (fn
+    t_varint
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (let s0 (call varint_encode (const u64 0)))
+    (call chk "varint 0" (and (eq (str.len s0) (const u64 1)) (eq (str.byte_at s0 (const u64 0)) (const u8 0))))
+    (let b1 (call varint_encode (const u64 63)))
+    (call
+      chk
+      "varint 63 len1"
+      (and (eq (str.len b1) (const u64 1)) (eq (str.byte_at b1 (const u64 0)) (const u8 63))))
+    (let b2 (call varint_encode (const u64 64)))
+    (call chk "varint 64 len2" (eq (str.len b2) (const u64 2)))
+    (let b3 (call varint_encode (const u64 15293)))
+    (call chk "varint 15293" (str.eq (call hex_encode_str b3) "7bbd"))
+    (let b4 (call varint_encode (const u64 16384)))
+    (call chk "varint 16384 len4" (eq (str.len b4) (const u64 4)))
+    (let b5 (call varint_encode (const u64 1073741823)))
+    (call chk "varint max4" (eq (str.len b5) (const u64 4)))
+    (let b6 (call varint_encode (const u64 1073741824)))
+    (call chk "varint 2^30 len8" (eq (str.len b6) (const u64 8)))
+    (let b7 (call varint_encode (const u64 4611686018427387903)))
+    (call chk "varint max len8" (eq (str.len b7) (const u64 8)))
+    (let b8 (call varint_encode (const u64 494878333)))
+    (call chk "varint 494878333" (str.eq (call hex_encode_str b8) "9d7f3e7d"))
+    (let r0 (call varint_get b3 (const u64 0) (const u64 2)))
+    (call
+      chk
+      "varint get ok"
+      (and (get r0 ok) (and (eq (get r0 val) (const u64 15293)) (eq (get r0 next) (const u64 2)))))
+    (let r1 (call varint_get b3 (const u64 0) (const u64 1)))
+    (call chk "varint truncated" (not (get r1 ok)))
+    (let r2 (call varint_get "" (const u64 0) (const u64 0)))
+    (call chk "varint empty" (not (get r2 ok)))
+    (return (const unit)))
+  (fn
+    t_pn
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (call chk "pn len 0" (eq (call pn_encode_len (const u64 0) (const u64 0) (const bool false)) (const u64 1)))
+    (call
+      chk
+      "pn len 127"
+      (eq (call pn_encode_len (const u64 127) (const u64 0) (const bool true)) (const u64 1)))
+    (call
+      chk
+      "pn len 128"
+      (eq (call pn_encode_len (const u64 128) (const u64 0) (const bool true)) (const u64 2)))
+    (call
+      chk
+      "pn len 32768"
+      (eq (call pn_encode_len (const u64 32768) (const u64 0) (const bool true)) (const u64 3)))
+    (call
+      chk
+      "pn len 8388608"
+      (eq (call pn_encode_len (const u64 8388608) (const u64 0) (const bool true)) (const u64 4)))
+    (call
+      chk
+      "pn decode RFC"
+      (eq
+        (call decode_pn (const u64 2821665002) (const bool true) (const u64 39730) (const u64 2))
+        (const u64 2821692210)))
+    (call
+      chk
+      "pn decode first"
+      (and
+        (eq (call decode_pn (const u64 0) (const bool false) (const u64 0) (const u64 1)) (const u64 0))
+        (eq (call decode_pn (const u64 0) (const bool false) (const u64 42) (const u64 1)) (const u64 42))))
+    (call
+      chk
+      "pn decode wrap"
+      (eq (call decode_pn (const u64 254) (const bool true) (const u64 1) (const u64 1)) (const u64 257)))
+    (call
+      chk
+      "pn decode back"
+      (eq (call decode_pn (const u64 257) (const bool true) (const u64 254) (const u64 1)) (const u64 254)))
+    (return (const unit)))
+  (fn
+    t_frames_basic
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (let h (call buf_out (const u64 256)))
+    (let pd (call frame_put_padding h (const u64 3)))
+    (let s (call b_take_string h))
+    (let f (call frame_parse s (const u64 0) (str.len s)))
+    (call
+      chk
+      "padding parse"
+      (and
+        (get f ok)
+        (and (eq (get f ftype) (const u64 0)) (and (eq (get f next) (const u64 1)) (not (get f ack_eliciting))))))
+    (drop f)
+    (let hr (call buf_out (const u64 64)))
+    (call frame_put_ping hr)
+    (let sr (call b_take_string hr))
+    (let fr (call frame_parse sr (const u64 0) (str.len sr)))
+    (call chk "ping parse" (and (get fr ok) (and (eq (get fr ftype) (const u64 1)) (get fr ack_eliciting))))
+    (drop fr)
+    (let ha (call buf_out (const u64 128)))
+    (call
+      frame_put_ack_header
+      ha
+      (const u64 20)
+      (const u64 5)
+      (const u64 1)
+      (const u64 2)
+      (const bool true)
+      (const u64 1)
+      (const u64 2)
+      (const u64 3))
+    (call frame_put_ack_range ha (const u64 3) (const u64 1))
+    (call frame_put_ack_ecn ha (const u64 1) (const u64 2) (const u64 3))
+    (let sa (call b_take_string ha))
+    (let fa (call frame_parse sa (const u64 0) (str.len sa)))
+    (call
+      chk
+      "ack ecn parse"
+      (and
+        (get fa ok)
+        (and
+          (eq (get fa ftype) (const u64 3))
+          (and
+            (eq (get fa largest_ack) (const u64 20))
+            (and
+              (eq (get fa ack_delay) (const u64 5))
+              (and
+                (eq (get fa range_count) (const u64 1))
+                (and
+                  (eq (get fa first_range) (const u64 2))
+                  (and
+                    (eq (get fa ecn0) (const u64 1))
+                    (and (eq (get fa ecn1) (const u64 2)) (and (eq (get fa ecn2) (const u64 3)) (not (get fa ack_eliciting))))))))))))
+    (drop fa)
+    (let hq (call buf_out (const u64 64)))
+    (call frame_put_reset_stream hq (const u64 4) (const u64 9) (const u64 1000))
+    (let sq (call b_take_string hq))
+    (let fq (call frame_parse sq (const u64 0) (str.len sq)))
+    (call
+      chk
+      "reset stream"
+      (and
+        (get fq ok)
+        (and
+          (eq (get fq ftype) (const u64 4))
+          (and
+            (eq (get fq stream_id) (const u64 4))
+            (and (eq (get fq err_code) (const u64 9)) (eq (get fq max_val) (const u64 1000)))))))
+    (drop fq)
+    (let hst (call buf_out (const u64 64)))
+    (call frame_put_stop_sending hst (const u64 8) (const u64 7))
+    (let sst (call b_take_string hst))
+    (let fst (call frame_parse sst (const u64 0) (str.len sst)))
+    (call
+      chk
+      "stop sending"
+      (and
+        (get fst ok)
+        (and
+          (eq (get fst ftype) (const u64 5))
+          (and (eq (get fst stream_id) (const u64 8)) (eq (get fst err_code) (const u64 7))))))
+    (drop fst)
+    (let hc (call buf_out (const u64 128)))
+    (call frame_put_crypto hc (const u64 100) "abc")
+    (let sc (call b_take_string hc))
+    (let fc (call frame_parse sc (const u64 0) (str.len sc)))
+    (call
+      chk
+      "crypto frame"
+      (and
+        (get fc ok)
+        (and
+          (eq (get fc ftype) (const u64 6))
+          (and
+            (eq (get fc offset) (const u64 100))
+            (and (eq (get fc length) (const u64 3)) (eq (get fc data_off) (const u64 4)))))))
+    (drop fc)
+    (let hnt (call buf_out (const u64 64)))
+    (call frame_put_new_token hnt "tok")
+    (let snt (call b_take_string hnt))
+    (let fnt (call frame_parse snt (const u64 0) (str.len snt)))
+    (call
+      chk
+      "new token"
+      (and (get fnt ok) (and (eq (get fnt ftype) (const u64 7)) (eq (get fnt length) (const u64 3)))))
+    (drop fnt)
+    (let hp (call buf_out (const u64 64)))
+    (call frame_put_path_challenge hp "12345678")
+    (let sp (call b_take_string hp))
+    (let fp (call frame_parse sp (const u64 0) (str.len sp)))
+    (call chk "path challenge" (and (get fp ok) (eq (get fp ftype) (const u64 26))))
+    (drop fp)
+    (let hpr (call buf_out (const u64 64)))
+    (call frame_put_path_response hpr "abcdefgh")
+    (let spr (call b_take_string hpr))
+    (let fpr (call frame_parse spr (const u64 0) (str.len spr)))
+    (call chk "path response" (and (get fpr ok) (eq (get fpr ftype) (const u64 27))))
+    (drop fpr)
+    (let hcid (call buf_out (const u64 96)))
+    (call frame_put_new_connection_id hcid (const u64 2) (const u64 1) "12345678" "0123456789abcdef")
+    (let scid (call b_take_string hcid))
+    (let fcid (call frame_parse scid (const u64 0) (str.len scid)))
+    (call
+      chk
+      "new conn id"
+      (and
+        (get fcid ok)
+        (and
+          (eq (get fcid ftype) (const u64 24))
+          (and
+            (eq (get fcid seq) (const u64 2))
+            (and (eq (get fcid retire_prior_to) (const u64 1)) (eq (get fcid cid_len) (const u64 8)))))))
+    (drop fcid)
+    (let hret (call buf_out (const u64 64)))
+    (call frame_put_retire_connection_id hret (const u64 3))
+    (let sret (call b_take_string hret))
+    (let fret (call frame_parse sret (const u64 0) (str.len sret)))
+    (call
+      chk
+      "retire conn id"
+      (and (get fret ok) (and (eq (get fret ftype) (const u64 25)) (eq (get fret max_val) (const u64 3)))))
+    (drop fret)
+    (let hcl (call buf_out (const u64 128)))
+    (call frame_put_connection_close hcl (const bool false) (const u64 10) (const u64 6) "bye")
+    (let scl (call b_take_string hcl))
+    (let fcl (call frame_parse scl (const u64 0) (str.len scl)))
+    (call
+      chk
+      "close transport"
+      (and
+        (get fcl ok)
+        (and
+          (eq (get fcl ftype) (const u64 28))
+          (and
+            (eq (get fcl err_code) (const u64 10))
+            (and
+              (eq (get fcl frame_type_field) (const u64 6))
+              (and (eq (get fcl reason_len) (const u64 3)) (not (get fcl ack_eliciting))))))))
+    (drop fcl)
+    (let hca (call buf_out (const u64 128)))
+    (call frame_put_connection_close hca (const bool true) (const u64 42) (const u64 0) "app")
+    (let sca (call b_take_string hca))
+    (let fca (call frame_parse sca (const u64 0) (str.len sca)))
+    (call
+      chk
+      "close app"
+      (and (get fca ok) (and (eq (get fca ftype) (const u64 29)) (eq (get fca err_code) (const u64 42)))))
+    (drop fca)
+    (let hhd (call buf_out (const u64 16)))
+    (call frame_put_handshake_done hhd)
+    (let shd (call b_take_string hhd))
+    (let fhd (call frame_parse shd (const u64 0) (str.len shd)))
+    (call
+      chk
+      "handshake done"
+      (and (get fhd ok) (and (eq (get fhd ftype) (const u64 30)) (get fhd ack_eliciting))))
+    (drop fhd)
+    (return (const unit)))
+  (fn
+    t_frames_stream_ack
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (let h (call buf_out (const u64 128)))
+    (call frame_put_stream h (const u64 4) (const u64 100) (const bool true) "stream-data")
+    (let s (call b_take_string h))
+    (let f (call frame_parse s (const u64 0) (str.len s)))
+    (call
+      chk
+      "stream frame fields"
+      (and
+        (get f ok)
+        (and
+          (eq (get f ftype) (const u64 15))
+          (and
+            (eq (get f stream_id) (const u64 4))
+            (and (eq (get f offset) (const u64 100)) (and (eq (get f length) (const u64 11)) (get f fin)))))))
+    (drop f)
+    (let ns (call hexs "080068656c6c6f"))
+    (let f2 (call frame_parse ns (const u64 0) (str.len ns)))
+    (call
+      chk
+      "stream no len"
+      (and (get f2 ok) (and (eq (get f2 ftype) (const u64 8)) (eq (get f2 length) (const u64 5)))))
+    (drop f2)
+    (let h2 (call buf_out (const u64 64)))
+    (call frame_put_max_data h2 (const u64 1000000))
+    (let s2 (call b_take_string h2))
+    (let f3 (call frame_parse s2 (const u64 0) (str.len s2)))
+    (call
+      chk
+      "max data"
+      (and (get f3 ok) (and (eq (get f3 ftype) (const u64 16)) (eq (get f3 max_val) (const u64 1000000)))))
+    (drop f3)
+    (let h3 (call buf_out (const u64 64)))
+    (call frame_put_max_stream_data h3 (const u64 4) (const u64 500))
+    (let s3 (call b_take_string h3))
+    (let f4 (call frame_parse s3 (const u64 0) (str.len s3)))
+    (call
+      chk
+      "max stream data"
+      (and
+        (get f4 ok)
+        (and
+          (eq (get f4 ftype) (const u64 17))
+          (and (eq (get f4 stream_id) (const u64 4)) (eq (get f4 max_val) (const u64 500))))))
+    (drop f4)
+    (let h4 (call buf_out (const u64 64)))
+    (call frame_put_max_streams h4 (const bool true) (const u64 64))
+    (let s4 (call b_take_string h4))
+    (let f5 (call frame_parse s4 (const u64 0) (str.len s4)))
+    (call
+      chk
+      "max streams"
+      (and (get f5 ok) (and (eq (get f5 ftype) (const u64 18)) (eq (get f5 max_val) (const u64 64)))))
+    (drop f5)
+    (let h5 (call buf_out (const u64 64)))
+    (call frame_put_data_blocked h5 (const u64 7))
+    (call frame_put_stream_data_blocked h5 (const u64 0) (const u64 8))
+    (call frame_put_streams_blocked h5 (const bool false) (const u64 9))
+    (let s5 (call b_take_string h5))
+    (let fb1 (call frame_parse s5 (const u64 0) (str.len s5)))
+    (call
+      chk
+      "data blocked"
+      (and (get fb1 ok) (and (eq (get fb1 ftype) (const u64 20)) (not (get fb1 ack_eliciting)))))
+    (let n1 (get fb1 next))
+    (drop fb1)
+    (let fb2 (call frame_parse s5 n1 (str.len s5)))
+    (call
+      chk
+      "stream data blocked"
+      (and (get fb2 ok) (and (eq (get fb2 ftype) (const u64 21)) (not (get fb2 ack_eliciting)))))
+    (let n2 (get fb2 next))
+    (drop fb2)
+    (let fb3 (call frame_parse s5 n2 (str.len s5)))
+    (call
+      chk
+      "streams blocked"
+      (and (get fb3 ok) (and (eq (get fb3 ftype) (const u64 23)) (not (get fb3 ack_eliciting)))))
+    (drop fb3)
+    (let hs_ack (call buf_out (const u64 64)))
+    (call
+      frame_put_ack_header
+      hs_ack
+      (const u64 5)
+      (const u64 0)
+      (const u64 1)
+      (const u64 1)
+      (const bool false)
+      (const u64 0)
+      (const u64 0)
+      (const u64 0))
+    (call frame_put_ack_range hs_ack (const u64 0) (const u64 0))
+    (let sa (call b_take_string hs_ack))
+    (let fa (call frame_parse sa (const u64 0) (str.len sa)))
+    (call chk "ack two ranges" (and (get fa ok) (eq (get fa range_count) (const u64 1))))
+    (drop fa)
+    (let hbad (call buf_out (const u64 32)))
+    (call
+      frame_put_ack_header
+      hbad
+      (const u64 1)
+      (const u64 0)
+      (const u64 0)
+      (const u64 5)
+      (const bool false)
+      (const u64 0)
+      (const u64 0)
+      (const u64 0))
+    (let sbad (call b_take_string hbad))
+    (let fbad (call frame_parse sbad (const u64 0) (str.len sbad)))
+    (call chk "ack first>largest invalid" (and (not (get fbad ok)) (eq (get fbad err) (call err_frame_encoding))))
+    (drop fbad)
+    (return (const unit)))
+  (fn
+    t_frames_invalid
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (let u (call hexs "1f"))
+    (let f1 (call frame_parse u (const u64 0) (const u64 1)))
+    (call chk "unknown frame type" (and (not (get f1 ok)) (eq (get f1 err) (call err_frame_encoding))))
+    (drop f1)
+    (let nm (call hexs "4001"))
+    (let f2 (call frame_parse nm (const u64 0) (const u64 2)))
+    (call chk "non minimal frame type" (and (not (get f2 ok)) (eq (get f2 err) (call err_protocol_violation))))
+    (drop f2)
+    (let tc (call hexs "0600056162"))
+    (let f3 (call frame_parse tc (const u64 0) (str.len tc)))
+    (call chk "truncated crypto" (and (not (get f3 ok)) (eq (get f3 err) (call err_frame_encoding))))
+    (drop f3)
+    (let nc (call hexs "18000000"))
+    (let f4 (call frame_parse nc (const u64 0) (str.len nc)))
+    (call chk "ncid zero len" (and (not (get f4 ok)) (eq (get f4 err) (call err_frame_encoding))))
+    (drop f4)
+    (let nc2 (call hexs "180102046162636430313233343536373839616263646566"))
+    (let f5 (call frame_parse nc2 (const u64 0) (str.len nc2)))
+    (call chk "ncid retire>seq" (and (not (get f5 ok)) (eq (get f5 err) (call err_frame_encoding))))
+    (drop f5)
+    (let nt (call hexs "0700"))
+    (let f6 (call frame_parse nt (const u64 0) (str.len nt)))
+    (call chk "new token empty" (and (not (get f6 ok)) (eq (get f6 err) (call err_frame_encoding))))
+    (drop f6)
+    (let ms (call hexs "12d000000000000001"))
+    (let f7 (call frame_parse ms (const u64 0) (str.len ms)))
+    (call chk "max streams limit" (and (not (get f7 ok)) (eq (get f7 err) (call err_frame_encoding))))
+    (drop f7)
+    (return (const unit)))
+  (fn
+    t_frame_rules
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (call chk "allowed stream 1rtt" (call frame_allowed (const u64 8) (const u64 3)))
+    (call chk "stream forbidden initial" (not (call frame_allowed (const u64 8) (const u64 0))))
+    (call chk "crypto allowed handshake" (call frame_allowed (const u64 6) (const u64 1)))
+    (call chk "crypto forbidden 0rtt" (not (call frame_allowed (const u64 6) (const u64 2))))
+    (call
+      chk
+      "handshake_done only 1rtt"
+      (and
+        (not (call frame_allowed (const u64 30) (const u64 0)))
+        (call frame_allowed (const u64 30) (const u64 3))))
+    (call chk "app close not initial" (not (call frame_allowed (const u64 29) (const u64 0))))
+    (call chk "transport close initial" (call frame_allowed (const u64 28) (const u64 0)))
+    (call chk "ack 0rtt forbidden" (not (call frame_allowed (const u64 2) (const u64 2))))
+    (call chk "path response 0rtt forbidden" (not (call frame_allowed (const u64 27) (const u64 2))))
+    (call chk "ack not ack eliciting" (not (call frame_ack_eliciting (const u64 2))))
+    (call chk "stream ack eliciting" (call frame_ack_eliciting (const u64 8)))
+    (call chk "blocked not ack eliciting" (not (call frame_ack_eliciting (const u64 20))))
+    (return (const unit)))
+  (fn
+    t_tp
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (let h (call buf_out (const u64 256)))
+    (call tp_encode_local h (const bool false) "" "clientcid" "" "" (const u64 30000))
+    (let sp (call b_take_string h))
+    (let r1 (call tp_decode sp (const u64 0) (str.len sp) (const bool true)))
+    (call chk "tp decode client" (and (get r1 ok) (eq (get r1 err) (const u64 0))))
+    (let p1 (get r1 params))
+    (drop r1)
+    (call
+      chk
+      "tp values"
+      (and
+        (eq (get p1 max_idle_timeout) (const u64 30000))
+        (and
+          (eq (get p1 max_udp_payload_size) (const u64 1472))
+          (and
+            (eq (get p1 initial_max_data) (const u64 16777216))
+            (and
+              (eq (get p1 initial_max_streams_bidi) (const u64 256))
+              (and
+                (eq (get p1 ack_delay_exponent) (const u64 3))
+                (and (eq (get p1 max_ack_delay) (const u64 25)) (str.eq (get p1 initial_scid) "clientcid"))))))))
+    (drop p1)
+    (let h2 (call buf_out (const u64 256)))
+    (call tp_encode_local h2 (const bool true) "odcid" "srv" "rsc" "0123456789abcdef" (const u64 10000))
+    (let ss (call b_take_string h2))
+    (let r2 (call tp_decode ss (const u64 0) (str.len ss) (const bool false)))
+    (call chk "tp decode server" (get r2 ok))
+    (let p2 (get r2 params))
+    (drop r2)
+    (call
+      chk
+      "tp server fields"
+      (and
+        (eq (get p2 max_idle_timeout) (const u64 10000))
+        (and
+          (get p2 has_orig_dcid)
+          (and
+            (str.eq (get p2 orig_dcid) "odcid")
+            (and
+              (get p2 has_reset_token)
+              (and
+                (eq (str.len (get p2 reset_token)) (const u64 16))
+                (and (get p2 has_retry_scid) (str.eq (get p2 retry_scid) "rsc"))))))))
+    (drop p2)
+    (let r3 (call tp_decode ss (const u64 0) (str.len ss) (const bool true)))
+    (call
+      chk
+      "tp server-only from client rejected"
+      (and (not (get r3 ok)) (eq (get r3 err) (call err_transport_parameter))))
+    (drop r3)
+    (let dup (call hexs "030244b0030244b0"))
+    (let r4 (call tp_decode dup (const u64 0) (str.len dup) (const bool true)))
+    (call chk "tp duplicate rejected" (and (not (get r4 ok)) (eq (get r4 err) (call err_transport_parameter))))
+    (drop r4)
+    (let badmtu (call hexs "030244af"))
+    (let r5 (call tp_decode badmtu (const u64 0) (str.len badmtu) (const bool true)))
+    (call chk "tp mtu<1200 rejected" (and (not (get r5 ok)) (eq (get r5 err) (call err_transport_parameter))))
+    (drop r5)
+    (let badmig (call hexs "0c0101"))
+    (let r6 (call tp_decode badmig (const u64 0) (str.len badmig) (const bool true)))
+    (call
+      chk
+      "tp disable_active_migration len"
+      (and (not (get r6 ok)) (eq (get r6 err) (call err_transport_parameter))))
+    (drop r6)
+    (let badade (call hexs "0a0115"))
+    (let r7 (call tp_decode badade (const u64 0) (str.len badade) (const bool true)))
+    (call chk "tp ack_delay_exp limit" (and (not (get r7 ok)) (eq (get r7 err) (call err_transport_parameter))))
+    (drop r7)
+    (let unk (call hexs "4040020102"))
+    (let r8 (call tp_decode unk (const u64 0) (str.len unk) (const bool true)))
+    (call chk "tp unknown ignored" (and (get r8 ok) (eq (get r8 err) (const u64 0))))
+    (drop r8)
+    (return (const unit)))
+  (fn
+    t_stream_ooo
+    (params)
+    (ret unit)
+    (effects io alloc abort)
+    (let tbl (call stream_slots_new))
+    (let slot (call stream_alloc tbl (const u64 0) (const u64 4096) (const u64 4096)))
+    (call chk "stream alloc" (ne slot (const u64 0)))
+    (let hw (call buf_from_string "world"))
+    (let hh (call buf_from_string "hello"))
+    (let r2 (call stream_recv_chunk tbl slot (const u64 5) hw (const u64 0) (const u64 5) (const bool true)))
+    (call chk "ooo first" (and (get r2 ok) (eq (get r2 contig) (const u64 0))))
+    (drop r2)
+    (let r1 (call stream_recv_chunk tbl slot (const u64 0) hh (const u64 0) (const u64 5) (const bool false)))
+    (call chk "ooo fill" (and (get r1 ok) (eq (get r1 contig) (const u64 10))))
+    (drop r1)
+    (let out (call stream_read_data tbl slot (const u64 100)))
+    (call chk "ooo read" (str.eq out "helloworld"))
+    (let hx (call buf_from_string "x"))
+    (let r3 (call stream_recv_chunk tbl slot (const u64 10) hx (const u64 0) (const u64 1) (const bool true)))
+    (call chk "final size mismatch" (not (get r3 ok)))
+    (drop r3)
+    (let slot2 (call stream_alloc tbl (const u64 4) (const u64 4096) (const u64 4)))
+    (let r4 (call stream_recv_chunk tbl slot2 (const u64 3) hh (const u64 0) (const u64 5) (const bool false)))
+    (call chk "stream flow control" (not (get r4 ok)))
+    (drop r4)
+    (let okw (call stream_append_send tbl slot "abcdef" (const bool true)))
+    (call chk "stream append" okw)
+    (call chk "stream send len" (eq (call b_get_u64 tbl (add slot (call s_send_len))) (const u64 6)))
+    (return (const unit)))
+  (fn
+    main
+    (params)
+    (ret u32)
+    (effects io alloc abort)
+    (call t_varint)
+    (call t_pn)
+    (call t_frames_basic)
+    (call t_frames_stream_ack)
+    (call t_frames_invalid)
+    (call t_frame_rules)
+    (call t_tp)
+    (call t_stream_ooo)
+    (print "ALL LOGIC TESTS PASSED")
+    (println "")
+    (return (const u32 0))))

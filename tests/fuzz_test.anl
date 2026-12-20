@@ -1,0 +1,118 @@
+(anl 1
+  (module anquic.tests.fuzz)
+
+  (import "../src/conn.anl"
+    (only conn_new config_client config_server conn_recv conn_send conn_free
+          conn_config))
+  (import "../src/frame.anl" (only frame_parse frame_allowed frame_ack_eliciting))
+  (import "../src/wire.anl" (only pkt_parse tp_decode vn_build))
+  (import "../src/util.anl" (only buf_out b_take_string b_slice_to_string))
+
+  (fn next_rand
+    (params (s u64))
+    (ret u64)
+    (effects)
+    (let x (bxor s (shl s (const u64 13))))
+    (let y (bxor x (shr x (const u64 7))))
+    (let z (bxor y (shl y (const u64 17))))
+    (return z))
+
+  (type struct split_fuzz_res
+    (field data string)
+    (field seed u64))
+
+  (fn rand_datagram
+    (params (seed u64))
+    (ret split_fuzz_res)
+    (effects io alloc)
+    (let st (call next_rand seed))
+    (let len (rem_u64_dummy st (const u64 1280)))
+    (let h (call buf_out (add len (const u64 1))))
+    (let i (const u64 0))
+    (while (lt i len)
+      (do
+        (set st (call next_rand st))
+        (let by (cast wrap u32 (band st (const u64 255))))
+        (let ok (bytes.append_u8 h by))
+        (set i (add i (const u64 1)))))
+    (let s (call b_take_string h))
+    (return (make split_fuzz_res (field data s) (field seed st))))
+
+  (fn rem_u64_dummy
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects alloc)
+    (return (match (rem a b) (ok v) v (err) (const u64 0))))
+
+  (fn main
+    (params) (ret u32) (effects io alloc)
+    (let now (const u64 1000))
+    (let seed (const u64 11400714819323198485))
+    (let srv (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let cli (call conn_new (call config_client "h3") now))
+    (let initd (call conn_send cli now))
+    (let i (const u64 0))
+    (while (lt i (const u64 2500))
+      (do
+        (let r (call rand_datagram seed))
+        (let d (get r data))
+        (set seed (get r seed))
+        (drop r)
+        ;; inject header-ish prefixes and mutate the valid Initial packet
+        (if (eq (rem_i i (const u64 5)) (const u64 0))
+          (do
+            (let mut (dev_mutate initd seed))
+            (let er (call conn_recv srv mut (const u64 0) (str.len mut) now))
+            (set seed (call next_rand seed)))
+          (do))
+        (let er2 (call conn_recv srv d (const u64 0) (str.len d) now))
+        (let er3 (call conn_recv cli d (const u64 0) (str.len d) now))
+        ;; frame / packet / TP parsers on adversarial bytes
+        (let f (call frame_parse d (const u64 0) (str.len d)))
+        (let ft (get f ftype))
+        (drop f)
+        (let p (call pkt_parse d (const u64 0) (str.len d) (rem_u64_dummy seed (const u64 21))))
+        (drop p)
+        (let tr (call tp_decode d (const u64 0) (str.len d) (const bool false)))
+        (drop tr)
+        (if (eq (rem_i i (const u64 200)) (const u64 0))
+          (do
+            (call conn_free srv)
+            (call conn_free cli)
+            (set srv (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+            (set cli (call conn_new (call config_client "h3") now))))
+        (set now (add now (const u64 1000)))
+        (set i (add i (const u64 1)))))
+    (call conn_free srv)
+    (call conn_free cli)
+    (print "FUZZ OK 2500 adversarial datagrams")
+    (println "")
+    (return (const u32 0)))
+
+  (fn rem_i
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects alloc)
+    (return (rem_u64_dummy a b)))
+
+  (fn dev_mutate
+    (params (s string) (seed u64))
+    (ret string)
+    (effects io alloc)
+    (let n (str.len s))
+    (if (le n (const u64 0)) (do (return "")) (do))
+    (let pos (rem_u64_dummy seed n))
+    (let old (str.byte_at s pos))
+    (let nb (cast wrap u8 (bxor (cast wrap u64 old) (const u64 90))))
+    (let pre (str.slice s (const u64 0) pos))
+    (let post (str.slice s (add pos (const u64 1)) (sub (sub n pos) (const u64 1))))
+    (let h (call buf_out (add n (const u64 1))))
+    (let a1 (bytes.append_str h pre))
+    (let a2 (bytes.append_u8 h (cast wrap u32 nb)))
+    (let a3 (bytes.append_str h post))
+    (let out (call b_take_string h))
+    ;; sometimes truncate
+    (if (eq (band seed (const u64 3)) (const u64 0))
+      (do (return (str.slice out (const u64 0) (sub n (const u64 3)))))
+      (do))
+    (return out)))

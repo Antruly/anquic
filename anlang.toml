@@ -1,0 +1,5 @@
+name = "anquic"
+entry = "src/main.anl"
+
+[build]
+out = "build/anquic"
