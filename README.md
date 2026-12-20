@@ -48,7 +48,8 @@
   congestion window growth, idle timeout, closing/draining, events.
 - **TLS 1.3 via OpenSSL** (`src/tls.anl`, `ffi/`): OpenSSL 3.5 QUIC TLS API
   (`SSL_set_quic_tls_cbs` etc.) bridged through
-  `ffi/anquic_ossl.uvb` + `ffi/anquic_bridge.c`; CRYPTO frame data is fed to
+  `ffi/anquic_ossl.uvb` + `ffi/anquic_bridge.c`; the hot packet-path crypto
+  shim is in `ffi/anquic_shim.c`. CRYPTO frame data is fed to
   OpenSSL and TLS events are marshaled back into AnLang.
 - **Strict and verified.** RFC 9001 Appendix A vectors are checked byte for
   byte; frame/TP/header/connection behavior is differentially checked against
@@ -225,20 +226,22 @@ anquic/ngtcp2).  Step 1 target is ≥1.2×; Step 2 is ≥1.3×.
 
 | Workload | Unit | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | Step 1 | Step 2 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| pkt_parse_1rtt | ns/pkt | 410.42 / 177.69 | 517.82 / 220.83 | 424.11 / 175.84 | 518.12 / 221.69 | 0.79x | fail | fail |
-| pkt_build_1rtt | ns/pkt | 328.58 / 139.53 | 533.05 / 226.02 | 324.61 / 139.37 | 531.93 / 221.78 | 0.62x | fail | fail |
-| frame_parse_stream | ns/frame | 36.06 / 15.26 | 42.37 / 19.48 | 40.21 / 17.61 | 40.71 / 19.81 | 0.85x | fail | fail |
-| initial_handshake | ns/op | 1663.36 / 751.77 | 1933.28 / 927.77 | 1448.30 / 761.58 | 1907.83 / 940.74 | 0.86x | fail | fail |
-| hkdf_expand_label | ns/op | 3018.83 / 1282.85 | 2819.36 / 1188.53 | 3147.16 / 1299.58 | 2790.68 / 1192.71 | 1.07x | fail | fail |
-| stream_reassembly | MB/s | 4361.90 / 2732.41 | 14417.16 / 3219.85 | 5532.55 / 3403.08 | 14431.14 / 4828.21 | 3.31x | pass | pass |
-| ack_process | ns/op | 4011.44 / 1706.07 | 1794.70 / 767.48 | 4007.68 / 1700.65 | 1707.99 / 732.65 | 2.24x | pass | pass |
-| session_throughput | MB/s | 715.95 / 512.35 | 564.51 / 302.58 | 726.30 / 466.23 | 596.20 / 401.19 | 0.79x | fail | fail |
-| Max RSS | KiB | 9916 | 10628 | 9916 | 10628 | — | — | — |
+| pkt_parse_1rtt | ns/pkt | 210.96 / 175.27 | 142.92 / 119.33 | 210.17 / 173.34 | 144.02 / 119.32 | 1.48x | pass | pass |
+| pkt_build_1rtt | ns/pkt | 167.53 / 138.85 | 112.46 / 93.86 | 168.51 / 138.91 | 113.96 / 93.59 | 1.49x | pass | pass |
+| frame_parse_stream | ns/frame | 18.76 / 15.00 | 7.13 / 5.50 | 21.85 / 17.66 | 8.23 / 6.72 | 2.63x | pass | pass |
+| initial_handshake | ns/op | 907.09 / 750.80 | 731.17 / 604.76 | 915.78 / 754.95 | 726.98 / 602.21 | 1.24x | pass | fail |
+| hkdf_expand_label | ns/op | 1546.54 / 1279.73 | 192.61 / 158.29 | 1565.74 / 1295.51 | 193.28 / 159.04 | 8.03x | pass | pass |
+| stream_reassembly | MB/s | 8732.73 / 5730.38 | 15531.73 / 13515.37 | 8714.53 / 7978.86 | 15292.31 / 13002.69 | 1.78x | pass | pass |
+| ack_process | ns/op | 2060.27 / 1678.59 | 745.65 / 617.17 | 2044.33 / 1662.96 | 773.37 / 623.00 | 2.76x | pass | pass |
+| session_throughput | MB/s | 1257.13 / 1180.80 | 1531.02 / 1344.45 | 1269.46 / 991.88 | 1525.46 / 886.84 | 1.22x | pass | fail |
+| Max RSS | KiB | 9952 | 9612 | 9952 | 9620 | — | — | — |
 
-The two MB/s workloads beat the targets; the six packet/frame-protection and
-HKDF workloads do not yet meet Step 1.  See
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for bottleneck notes and the list
-of missing AnLang primitives.
+All eight workloads meet the Step 1 target (≥1.2×) and RSS is below ngtcp2.
+Step 2 (≥1.3×) is met for six workloads; `initial_handshake` (1.24×) and
+`session_throughput` (1.22×) remain below it because their large-payload
+AES-GCM core is the same OpenSSL AES-NI/GHASH path used by ngtcp2.  See
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the before/after comparison,
+callgrind instruction evidence and bottleneck notes.
 <!-- BENCH_TABLE_END -->
 
 `valk` could not be built from the provided reference tree (it contains only
@@ -262,8 +265,9 @@ of missing AnLang primitives.
 Pre-1.0 and under active development.  The sans-IO handshake, stream/flow
 control, packet/frame layers, OpenSSL FFI bridge, RFC 9001 vectors and ngtcp2
 differential suites pass on Linux x86_64 with the pinned AnLang toolchain
-snapshot.  Performance targets (see `docs/BENCHMARKS.md`) are not yet met on
-the packet-protection and frame-parsing workloads.
+snapshot.  Step 1 performance targets (≥1.2× over ngtcp2 on every workload,
+see `docs/BENCHMARKS.md`) are met; Step 2 (≥1.3×) is met on six of eight
+workloads.
 
 ## License
 

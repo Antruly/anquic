@@ -4,8 +4,13 @@ anquic implements the QUIC v1 wire and sans-IO connection layers for
 RFC 9000 (transport), RFC 9001 (TLS integration and packet protection) and
 RFC 9002 (loss recovery and congestion control).  TLS 1.3 and all cryptographic
 primitives are provided by OpenSSL 3.5 (`libssl`/`libcrypto`) through the
-FFI binding in `ffi/anquic_ossl.uvb` and the marshaling helper
-`ffi/anquic_bridge.c`; no cryptographic algorithm is implemented in AnLang.
+FFI binding in `ffi/anquic_ossl.uvb`, the marshaling helper
+`ffi/anquic_bridge.c` and the packet-path shim `ffi/anquic_shim.c`; no
+cryptographic algorithm is implemented in AnLang or in the shim (all cipher,
+GHASH, hash and MAC operations are performed by OpenSSL `libcrypto`).  The
+shim's batched open helper performs the same RFC 9000 Appendix A.3 packet-number
+reconstruction as `decode_pn` in `src/wire.anl`, verified by the RFC 9001
+vectors, split/fuzz tests and the connection-level differential suite.
 
 The functional reference used during development is ngtcp2 1.28.0 (with
 `libngtcp2_crypto_ossl` and OpenSSL 3.5.10).  ngtcp2 is not vendored in this

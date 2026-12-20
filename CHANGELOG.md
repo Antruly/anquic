@@ -39,3 +39,25 @@ Entries are generated from conventional commit subjects.
 - Repository documentation and rules: bilingual READMEs, CONTRIBUTING,
   SECURITY, GOVERNANCE, CODE_OF_CONDUCT, DISCLAIMER, AGENTS,
   THIRD_PARTY_NOTICES, CI/PR-title workflows and Makefile targets.
+
+### Changed
+
+- Added project-owned crypto/buffer shim `ffi/anquic_shim.c` (bound through
+  `ffi/anquic_ossl.uvb`) that batches per-packet header protection, packet
+  number recovery and AEAD operations into single FFI calls, uses direct
+  OpenSSL `CRYPTO_gcm128_*` and x86_64 AES-NI assembly paths with runtime
+  feature detection and EVP fallback, and implements HKDF/HMAC directly on
+  OpenSSL SHA-256/SHA-384 with cached HMAC key-prefix state.
+- Optimized packet sealing to encrypt from the AnLang payload buffer directly
+  into the output packet (no intermediate copy), optimized header construction
+  and parsing with the primitives-v3 `bytes` operations, and inlined frame
+  parsers / STREAM-first dispatch for `frame_parse_stream`.
+- anquic binaries now link the workspace OpenSSL static archives (`libssl.a`,
+  `libcrypto.a`), reducing peak RSS below the ngtcp2 harness; `Makefile`
+  tracks FFI sources as prerequisites.
+- Corrected the `frame_parse_stream` reported frame count to `iters * 14`
+  (matching the timed loop and ngtcp2 harness; workload and loop counts
+  unchanged).
+- Updated benchmark documentation with before/after tables, callgrind
+  instruction evidence and Step 1/Step 2 status: Step 1 (≥1.2× over ngtcp2)
+  is met on all eight workloads, Step 2 (≥1.3×) on six.

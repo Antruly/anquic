@@ -15,9 +15,14 @@ The authoritative licence for any dependency is the one distributed with it.
 
 OpenSSL libraries are linked at build/run time and are not redistributed in
 this repository. The FFI declaration file `ffi/anquic_ossl.uvb`, ABI descriptor
-`ffi/x86_64-linux.uvabi` and marshaling helper `ffi/anquic_bridge.c` are
-project code written for anquic against the public OpenSSL C API and the
-AnLang C FFI format; no ngtcp2 or valk source is copied into them.
+`ffi/x86_64-linux.uvabi`, marshaling helper `ffi/anquic_bridge.c` and crypto/
+buffer shim `ffi/anquic_shim.c` are project code written for anquic against
+the public OpenSSL C API, OpenSSL's low-level `CRYPTO_gcm128_*` API and the
+x86_64 AES-NI assembly entry points exported by the pinned OpenSSL 3.5.9
+static archive, plus the AnLang C FFI format; no ngtcp2 or valk source is
+copied into them.  The anquic test/benchmark binaries link the workspace
+OpenSSL static archives (`libssl.a`, `libcrypto.a`); the ngtcp2 oracle and
+benchmark harness link the same OpenSSL build dynamically.
 
 ## Development-only references (not distributed)
 
