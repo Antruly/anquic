@@ -10,7 +10,12 @@ cryptographic algorithm is implemented in AnLang or in the shim (all cipher,
 GHASH, hash and MAC operations are performed by OpenSSL `libcrypto`).  The
 shim's batched open helper performs the same RFC 9000 Appendix A.3 packet-number
 reconstruction as `decode_pn` in `src/wire.anl`, verified by the RFC 9001
-vectors, split/fuzz tests and the connection-level differential suite.
+vectors, split/fuzz tests and the connection-level differential suite.  Its
+AES-GCM fast path calls OpenSSL's fused AES-NI GCM entry points, AES-NI
+CTR/block routines and the GCM context's GHASH callback; the shim performs
+only GCM bookkeeping (counter advance, zero padding, length block, tag
+XOR/compare) around those OpenSSL primitives, with EVP fallback for
+ChaCha20-Poly1305 and non-AES-NI/AVX hosts.
 
 The functional reference used during development is ngtcp2 1.28.0 (with
 `libngtcp2_crypto_ossl` and OpenSSL 3.5.10).  ngtcp2 is not vendored in this
