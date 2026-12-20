@@ -34,15 +34,22 @@ define build_anl
 	$(CLANG) $(3) $(2).ll $(BRIDGE) $(OSSL_INC) $(OSSL_LIBDIRS) $(OSSL_LIBS) -o $(2)
 endef
 
-check: $(SRCS) tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/oracle_tool.anl tests/bench/bench_anquic.anl
+TEST_ANL := tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/split_test.anl tests/fuzz_test.anl tests/oracle_tool.anl
+BENCH_ANL := tests/bench/bench_anquic.anl
+
+check: $(SRCS) $(TEST_ANL)
 	@mkdir -p $(BUILD)
-	@for f in src/*.anl tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/oracle_tool.anl tests/bench/bench_anquic.anl; do \
+	@for f in src/*.anl $(TEST_ANL); do \
 	  echo "check $$f"; \
 	  $(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) "$$f" "$(BUILD)/check.ll" || exit 1; \
 	done
+	@if [ -f $(BENCH_ANL) ]; then \
+	  echo "check $(BENCH_ANL)"; \
+	  $(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) $(BENCH_ANL) "$(BUILD)/check.ll" || exit 1; \
+	fi
 	@rm -f $(BUILD)/check.ll
 
-build: prepare $(BUILD)/anquic $(BUILD)/vectors_test $(BUILD)/logic_test $(BUILD)/conn_test $(BUILD)/split_test $(BUILD)/oracle_tool
+build: prepare $(BUILD)/anquic $(BUILD)/vectors_test $(BUILD)/logic_test $(BUILD)/conn_test $(BUILD)/split_test $(BUILD)/fuzz_test $(BUILD)/oracle_tool
 
 build-baseline: prepare
 	$(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) tests/bench/bench_anquic.anl $(BUILD)/bench_anquic_baseline.ll
@@ -63,6 +70,9 @@ $(BUILD)/conn_test: tests/conn_test.anl $(SRCS) | prepare
 $(BUILD)/split_test: tests/split_test.anl $(SRCS) | prepare
 	$(call build_anl,tests/split_test.anl,$@,$(NATIVE_FLAGS))
 
+$(BUILD)/fuzz_test: tests/fuzz_test.anl $(SRCS) | prepare
+	$(call build_anl,tests/fuzz_test.anl,$@,$(NATIVE_FLAGS))
+
 $(BUILD)/oracle_tool: tests/oracle_tool.anl $(SRCS) | prepare
 	$(call build_anl,tests/oracle_tool.anl,$@,$(NATIVE_FLAGS))
 
@@ -81,7 +91,7 @@ split-test: build
 	./$(BUILD)/split_test
 
 fuzz-test: build
-	python3 tests/fuzz_test.py
+	timeout 120 ./$(BUILD)/fuzz_test
 
 $(BUILD)/bench_anquic: tests/bench/bench_anquic.anl $(SRCS) | prepare
 	$(call build_anl,tests/bench/bench_anquic.anl,$@,$(NATIVE_FLAGS))

@@ -96,6 +96,24 @@ def varint_decode(data, off):
     return v, off + n
 
 
+def tp_entries(raw):
+    """Yield (param_id, raw_value) for structurally valid transport parameters."""
+    off = 0
+    while off < len(raw):
+        r = varint_decode(raw, off)
+        if r is None:
+            return
+        pid, off = r
+        rl = varint_decode(raw, off)
+        if rl is None:
+            return
+        vlen, off = rl
+        if off + vlen > len(raw):
+            return
+        yield pid, raw[off:off + vlen]
+        off += vlen
+
+
 def has_duplicate_tp(raw):
     seen = set()
     off = 0
@@ -114,6 +132,15 @@ def has_duplicate_tp(raw):
         if off + vlen > len(raw):
             return False
         off += vlen
+    return False
+
+
+def tp_has_bad_udp_payload(raw):
+    for pid, val in tp_entries(raw):
+        if pid == 3:
+            r = varint_decode(val, 0)
+            if r is not None and r[0] < 1200:
+                return True
     return False
 
 
@@ -342,7 +369,7 @@ def main():
             raw = bytes.fromhex(hx)
             if a[0] == "0" and b[0] == "1" and has_duplicate_tp(raw):
                 note("tp_duplicate_accepted_by_ngtcp2_decoder")
-            elif a[0] == "0" and b[0] == "1" and bytes([0x03, 0x02]) in raw and int.from_bytes(raw[raw.find(bytes([0x03, 0x02]))+2:raw.find(bytes([0x03, 0x02]))+4], 'big') & 0x3fff < 1200:
+            elif a[0] == "0" and b[0] == "1" and tp_has_bad_udp_payload(raw):
                 note("tp_udp_payload_min_deferred")
             elif a[0] == "0" and b[0] == "1" and bytes([0x0e, 0x01, 0x01]) in raw:
                 note("tp_active_cid_limit_deferred")
