@@ -31,7 +31,7 @@ ANL_OSSL_LIBS := $(OSSL_STATIC_LIBDIR)/libssl.a $(OSSL_STATIC_LIBDIR)/libcrypto.
 NGTCP2_INC := -I$(NGTCP2_DIR)/lib -I$(NGTCP2_DIR)/lib/includes -I$(NGTCP2_DIR)/crypto -I$(NGTCP2_DIR)/crypto/includes -I$(NGTCP2_BUILD) -I$(NGTCP2_BUILD)/lib/includes
 NGTCP2_LIBS := $(NGTCP2_BUILD)/lib/libngtcp2.a $(NGTCP2_BUILD)/crypto/ossl/libngtcp2_crypto_ossl.a
 
-.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench lib capi-test clean
+.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench lib capi-test capi-bench clean
 
 all: build
 
@@ -141,6 +141,12 @@ $(BUILD)/capi_smoke_c: tests/capi_smoke.c $(CAPI_LIB) include/anquic.h | prepare
 capi-test: lib $(BUILD)/oracle_tool $(BUILD)/capi_smoke_c
 	python3 tests/capi_smoke.py
 	./$(BUILD)/capi_smoke_c
+
+$(BUILD)/bench_capi: tests/bench/bench_capi.c $(CAPI_LIB) include/anquic.h | prepare
+	$(CLANG) -O3 -Iinclude tests/bench/bench_capi.c -L$(BUILD) -lanquic -Wl,-rpath,'$$ORIGIN' -o $@
+
+capi-bench: $(BUILD)/bench_capi
+	./$(BUILD)/bench_capi
 
 clean:
 	rm -rf $(BUILD)
