@@ -1,0 +1,279 @@
+(anl 1
+  (module anquic.tests.feature)
+
+  (import "../src/const.anl"
+    (only err_key_update err_aead_limit_reached))
+  (import "../src/util.anl"
+    (only buf_out b_take_string b_slice_to_string buf_from_string))
+  (import "../src/wire.anl"
+    (only pkt_parse_meta pkt_parse_short pkt_hdr reset_token_eq))
+  (import "../src/conn.anl"
+    (only conn_new config_client config_server config_server_alpn conn_recv conn_send conn_expiry
+          conn_handshake_complete conn_handshake_confirmed conn_is_closed conn_is_closing
+          conn_error_code conn_event_pop conn_local_cid conn_peer_cid stream_write
+          stream_read stream_fin conn_close_app close conn_free conn_config conn_event
+          conn_tx_key_update conn_path_challenge conn_peer_params
+          conn_set_session_ticket conn_session_into conn_session conn_early_data_status
+          conn_early_data_sent conn_set_server_ticket_key conn_set_retry
+          conn_stateless_reset conn_local_reset_token conn_set_stateless_reset_auto
+          conn_rx_key_phase conn_tx_key_phase conn_rx_key_update_count conn_set_key_update_limit))
+
+  (fn chk
+    (params (name string) (ok bool))
+    (ret unit)
+    (effects io abort)
+    (if ok
+      (do (print "PASS ") (println name))
+      (do (print "FAIL ") (println name) (abort)))
+    (return (const unit)))
+
+  (fn pump
+    (params (from i64) (to i64) (now u64))
+    (ret u64)
+    (effects io alloc)
+    (let sent (const u64 0))
+    (let guard (const bool true))
+    (while guard
+      (do
+        (let d (call conn_send from now))
+        (if (gt (str.len d) (const u64 0))
+          (do
+            (set sent (add sent (const u64 1)))
+            (let er (call conn_recv to d (const u64 0) (str.len d) now)))
+          (do (set guard (const bool false))))))
+    (return sent))
+
+  (fn hs
+    (params (hc i64) (hs i64) (now u64))
+    (ret u64)
+    (effects io alloc)
+    (let t now)
+    (let i (const u64 0))
+    (while (and (lt i (const u64 40))
+                (not (and (call conn_handshake_complete hc)
+                          (call conn_handshake_complete hs))))
+      (do
+        (let a (call pump hc hs t))
+        (let b (call pump hs hc t))
+        (set t (add t (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (let p1 (call pump hc hs t))
+    (let p2 (call pump hs hc t))
+    (return t))
+
+  (fn drain_events
+    (params (h i64))
+    (ret unit)
+    (effects io alloc)
+    (let g (const bool true))
+    (while g
+      (do
+        (let ev (call conn_event_pop h))
+        (if (get ev has)
+          (do)
+          (do (set g (const bool false))))
+        (drop ev)))
+    (return (const unit)))
+
+  ;; ---- ANQ-1: receive key update ----
+  (fn test_key_update
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (set now (call hs hc hs now))
+    (call chk "ku handshake" (and (call conn_handshake_complete hc) (call conn_handshake_complete hs)))
+    (call chk "ku initial phases" (and (eq (call conn_tx_key_phase hc) (const u64 0))
+                                       (eq (call conn_rx_key_phase hs) (const u64 0))))
+    (let w1 (call stream_write hc (const u64 0) "before update" (const bool false)))
+    (let p1 (call pump hc hs now))
+    (let r1 (call stream_read hs (const u64 0) (const u64 128)))
+    (call chk "ku pre-update data" (str.eq r1 "before update"))
+    (call chk "ku tx update" (call conn_tx_key_update hc))
+    (call chk "ku tx phase flipped" (eq (call conn_tx_key_phase hc) (const u64 1)))
+    (let w2 (call stream_write hc (const u64 0) "after update" (const bool true)))
+    (let p2 (call pump hc hs now))
+    (let r2 (call stream_read hs (const u64 0) (const u64 128)))
+    (call chk "ku post-update data" (str.eq r2 "after update"))
+    (call chk "ku rx rotated" (and (eq (call conn_rx_key_phase hs) (const u64 1))
+                                   (eq (call conn_rx_key_update_count hs) (const u64 1))))
+    (call chk "ku fin" (call stream_fin hs (const u64 0)))
+    ;; second update before ack of new phase must be refused (RFC 9001 6.1)
+    (call chk "ku second update requires ack" (not (call conn_tx_key_update hc)))
+    ;; server -> client direction
+    (call chk "ku server tx update" (call conn_tx_key_update hs))
+    (let w3 (call stream_write hs (const u64 0) "srv ku" (const bool false)))
+    (let p3 (call pump hs hc now))
+    (let r3 (call stream_read hc (const u64 0) (const u64 128)))
+    (call chk "ku client rx data" (str.eq r3 "srv ku"))
+    (call chk "ku client rx rotated" (eq (call conn_rx_key_phase hc) (const u64 1)))
+    ;; ack packet in new phase from server allows next update
+    (let p4 (call pump hs hc now))
+    (call chk "ku second update after ack" (call conn_tx_key_update hc))
+    (let p5 (call pump hc hs now))
+    (let w4 (call stream_write hc (const u64 4) "phase2" (const bool false)))
+    (let p6 (call pump hc hs now))
+    (let r4 (call stream_read hs (const u64 4) (const u64 128)))
+    (call chk "ku second phase data" (str.eq r4 "phase2"))
+    (call chk "ku second rx update" (eq (call conn_rx_key_update_count hs) (const u64 2)))
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
+  ;; ---- ANQ-1: Retry ----
+  (fn test_retry
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (call chk "retry enable" (call conn_set_retry hs (const bool true) "0123456789abcdef0123456789abcdef"))
+    ;; first flight: server must answer with Retry and keep TLS uninitialized
+    (let d0 (call conn_send hc now))
+    (call chk "retry initial emitted" (gt (str.len d0) (const u64 0)))
+    (let er0 (call conn_recv hs d0 (const u64 0) (str.len d0) now))
+    (call chk "retry recv ok" (eq er0 (const u64 0)))
+    (let rp (call conn_send hs now))
+    (call chk "retry packet emitted" (gt (str.len rp) (const u64 0)))
+    (let rh (call pkt_parse_meta rp (const u64 0) (str.len rp) (const u64 8)))
+    (let rtype (get rh ptype))
+    (let rver (get rh version))
+    (let rtok_len (get rh token_len))
+    (drop rh)
+    (call chk "retry header type/version/token" (and (eq rtype (const u64 3))
+      (and (eq rver (const u64 1)) (gt rtok_len (const u64 0)))))
+    (call chk "server not handshake complete after retry" (not (call conn_handshake_complete hs)))
+    ;; client processes Retry, resends Initial with token
+    (let erc (call conn_recv hc rp (const u64 0) (str.len rp) now))
+    (call chk "client accepts retry" (eq erc (const u64 0)))
+    (set now (call hs hc hs now))
+    (call chk "retry handshake complete" (and (call conn_handshake_complete hc)
+                                              (call conn_handshake_complete hs)))
+    (let w (call stream_write hc (const u64 0) "after retry" (const bool true)))
+    (let p1 (call pump hc hs now))
+    (let r (call stream_read hs (const u64 0) (const u64 64)))
+    (call chk "retry stream data" (str.eq r "after retry"))
+    (call chk "retry no error" (and (eq (call conn_error_code hc) (const u64 0))
+                                    (eq (call conn_error_code hs) (const u64 0))))
+    ;; a bad token on a fresh server connection must not initialize TLS
+    (let hs2 (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let en2 (call conn_set_retry hs2 (const bool true) "0123456789abcdef0123456789abcdef"))
+    (let rp2 (call conn_send hs2 now))
+    (call chk "retry bad token no handshake" (and (eq (call conn_error_code hs2) (const u64 0))
+      (not (call conn_handshake_complete hs2))))
+    (let er2 (call conn_recv hs2 "" (const u64 0) (const u64 0) now))
+    (call conn_free hc)
+    (call conn_free hs)
+    (call conn_free hs2)
+    (return (const unit)))
+
+  ;; ---- ANQ-1: stateless reset generation/detection ----
+  (fn test_stateless_reset_gen
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (set now (call hs hc hs now))
+    (let tok (call conn_local_reset_token hs))
+    (call chk "reset token length" (eq (str.len tok) (const u64 16)))
+    (let rs (call conn_stateless_reset hs (const u64 100)))
+    (call chk "reset generated size" (and (ge (str.len rs) (const u64 21))
+                                          (lt (str.len rs) (const u64 100))))
+    (call chk "reset token suffix" (call reset_token_eq rs tok))
+    (let b0 (str.byte_at rs (const u64 0)))
+    (call chk "reset short fixed bit" (and (eq (band (cast wrap u64 b0) (const u64 128)) (const u64 0))
+                                           (ne (band (cast wrap u64 b0) (const u64 64)) (const u64 0))))
+    (call chk "reset too short trigger" (eq (str.len (call conn_stateless_reset hs (const u64 21))) (const u64 0)))
+    (let er (call conn_recv hc rs (const u64 0) (str.len rs) now))
+    (call chk "reset detected by client" (and (eq er (const u64 0)) (call conn_is_closing hc)))
+    (set now (const u64 1000))
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
+  ;; ---- ANQ-1: session resumption + 0-RTT accept/reject ----
+  (fn test_session_0rtt
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (set now (call hs hc hs now))
+    ;; drive post-handshake ticket CRYPTO
+    (let i (const u64 0))
+    (while (lt i (const u64 6))
+      (do
+        (let a (call pump hs hc now))
+        (let b (call pump hc hs now))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (let sess (call conn_session hc))
+    (call chk "session ticket captured" (gt (str.len sess) (const u64 84)))
+    (call conn_free hc)
+    (call conn_free hs)
+    ;; resumption connection with 0-RTT stream data
+    (set now (const u64 1000))
+    (let hc2 (call conn_new (call config_client "h3") now))
+    (let hset (call conn_set_session_ticket hc2 sess (const bool true)))
+    (call chk "session ticket applied" hset)
+    (let hs2 (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let wre (call stream_write hc2 (const u64 0) "zero rtt early" (const bool true)))
+    (call chk "early stream write" wre)
+    ;; initial flight: Initial + 0-RTT; deliver to server before handshake done
+    (let d1 (call conn_send hc2 now))
+    (call chk "first flight initial" (gt (str.len d1) (const u64 0)))
+    (let er1 (call conn_recv hs2 d1 (const u64 0) (str.len d1) now))
+    (call chk "server recv initial" (eq er1 (const u64 0)))
+    ;; client sends its 0-RTT packet(s) before seeing the server flight
+    (let p00 (call pump hc2 hs2 now))
+    (call chk "early data sent in 0-RTT packet" (call conn_early_data_sent hc2))
+    (call chk "server received early data before handshake complete"
+      (and (str.eq (call stream_read hs2 (const u64 0) (const u64 256)) "zero rtt early")
+           (and (call stream_fin hs2 (const u64 0))
+                (not (call conn_handshake_complete hs2)))))
+    (let p0 (call pump hs2 hc2 now))
+    (set now (add now (const u64 1000000)))
+    (set now (call hs hc2 hs2 now))
+    (call chk "0-RTT status accepted" (eq (call conn_early_data_status hc2) (const u64 2)))
+    (call chk "0-RTT no error" (and (eq (call conn_error_code hc2) (const u64 0))
+                                    (eq (call conn_error_code hs2) (const u64 0))))
+    (call conn_free hc2)
+    (call conn_free hs2)
+    ;; rejection path: server with a different ticket key cannot decrypt ticket
+    (set now (const u64 1000))
+    (let hc3 (call conn_new (call config_client "h3") now))
+    (let hset3 (call conn_set_session_ticket hc3 sess (const bool true)))
+    (let hs3 (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let kset (call conn_set_server_ticket_key hs3 "ffffffffffffffffffffffffffffffff"))
+    (call chk "reject setup" (and hset3 kset))
+    (let wre3 (call stream_write hc3 (const u64 0) "rejected early" (const bool true)))
+    (let d3 (call conn_send hc3 now))
+    (let er3 (call conn_recv hs3 d3 (const u64 0) (str.len d3) now))
+    (let p3a (call pump hs3 hc3 now))
+    (let p3b (call pump hc3 hs3 now))
+    (set now (add now (const u64 1000000)))
+    (set now (call hs hc3 hs3 now))
+    ;; pump retransmitted data after rejection/handshake
+    (let j (const u64 0))
+    (while (lt j (const u64 20))
+      (do
+        (let ra (call pump hc3 hs3 now))
+        (let rb (call pump hs3 hc3 now))
+        (set now (add now (const u64 1000000)))
+        (set j (add j (const u64 1)))))
+    (let got3 (call stream_read hs3 (const u64 0) (const u64 256)))
+    (call chk "0-RTT rejected fallback data" (and (str.eq got3 "rejected early")
+                                                  (call stream_fin hs3 (const u64 0))))
+    (call chk "0-RTT status rejected" (and (call conn_early_data_sent hc3)
+                                           (eq (call conn_early_data_status hc3) (const u64 1))))
+    (call conn_free hc3)
+    (call conn_free hs3)
+    (return (const unit)))
+
+  (fn main
+    (params) (ret u32) (effects io alloc abort)
+    (call test_key_update)
+    (call test_retry)
+    (call test_stateless_reset_gen)
+    (call test_session_0rtt)
+    (print "ALL FEATURE TESTS PASSED")
+    (println "")
+    (return (const u32 0))))

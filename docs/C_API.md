@@ -3,7 +3,7 @@
 `make lib` builds a self-contained C ABI shared library and public header for
 C/C++ consumers (for example a libuvcpp/HttpArena QUIC/H3 transport layer):
 
-- `include/anquic.h` — public header (types, error codes, 95 exported `anq_*`
+- `include/anquic.h` — public header (types, error codes, 108 exported `anq_*`
   functions, stable layout of the `uint64_t`-field result structs).
 - `build/libanquic.so` — AnLang protocol sources (`src/*.anl`, including
   `src/capi.anl`) plus `ffi/anquic_bridge.c`, `ffi/anquic_shim.c` and the
@@ -73,6 +73,20 @@ clang -Iinclude app.c -Lbuild -lanquic -Wl,-rpath,'$ORIGIN' -o app
 
 (`-Wl,-rpath` or `LD_LIBRARY_PATH` must point at `build/` when the binary is
 not in the same directory.)
+
+## ANQ-1 additions (session, 0-RTT, Retry, stateless reset, key update)
+
+The following additive exports cover the ANQ-1 session/security block:
+`anq_conn_set_session_ticket`, `anq_conn_session_ticket`,
+`anq_conn_early_data_status`, `anq_conn_early_data_sent`,
+`anq_conn_set_server_ticket_key`, `anq_conn_set_retry`,
+`anq_conn_stateless_reset`, `anq_conn_local_reset_token`,
+`anq_conn_set_stateless_reset_auto`, `anq_conn_rx_key_phase`,
+`anq_conn_tx_key_phase`, `anq_conn_rx_key_update_count`,
+`anq_conn_set_key_update_limit`.  The session ticket returned by
+`anq_conn_session_ticket` is an anquic bundle (magic `ANQS`, TLS session bytes,
+and remembered peer transport parameters) accepted by
+`anq_conn_set_session_ticket`; raw serialized TLS sessions are also accepted.
 
 ## Conventions, errors and ownership
 

@@ -162,6 +162,19 @@ p_conn_local_cid = proto("anq_conn_local_cid", i64, i64, c_void_p, u64)
 p_conn_peer_cid = proto("anq_conn_peer_cid", i64, i64, c_void_p, u64)
 p_conn_tx_secret = proto("anq_conn_tx_traffic_secret", i64, i64, u64, c_void_p, u64)
 p_conn_rx_secret = proto("anq_conn_rx_traffic_secret", i64, i64, u64, c_void_p, u64)
+p_conn_set_session = proto("anq_conn_set_session_ticket", i32, i64, u8p, u64, i32)
+p_conn_session = proto("anq_conn_session_ticket", i64, i64, c_void_p, u64)
+p_conn_early_status = proto("anq_conn_early_data_status", i64, i64)
+p_conn_early_sent = proto("anq_conn_early_data_sent", i32, i64)
+p_conn_srv_tkey = proto("anq_conn_set_server_ticket_key", i32, i64, u8p, u64)
+p_conn_set_retry = proto("anq_conn_set_retry", i32, i64, i32, u8p, u64)
+p_conn_reset = proto("anq_conn_stateless_reset", i64, i64, u64, c_void_p, u64)
+p_conn_reset_tok = proto("anq_conn_local_reset_token", i64, i64, c_void_p, u64)
+p_conn_reset_auto = proto("anq_conn_set_stateless_reset_auto", i32, i64, i32)
+p_conn_rx_phase = proto("anq_conn_rx_key_phase", i64, i64)
+p_conn_tx_phase = proto("anq_conn_tx_key_phase", i64, i64)
+p_conn_rx_ku_count = proto("anq_conn_rx_key_update_count", i64, i64)
+p_conn_ku_limit = proto("anq_conn_set_key_update_limit", i32, i64, u64)
 
 HEADER_FIELDS = [
     "ok", "err", "is_long", "is_vn", "is_retry", "version", "ptype",
@@ -1057,6 +1070,169 @@ check("conn legacy server accepts without ALPN selection",
       and conn_alpn(hs_legacy) == (0, b""))
 p_conn_free(hc_legacy)
 p_conn_free(hs_legacy)
+
+# ---- 6c. ANQ-1 session/0-RTT/Retry/stateless reset/key update via C ABI ----
+def c_pump(a, b, t):
+    errs = []
+    for src, dst in ((a, b), (b, a)):
+        while True:
+            n = p_conn_send(src, t, sendbuf, 65535)
+            if n <= 0:
+                if n < 0:
+                    errs.append(n)
+                break
+            r = p_conn_recv(dst, bytes(sendbuf[:n]), n, t)
+            if r != 0:
+                errs.append(r)
+                break
+        if errs:
+            break
+    return errs
+
+
+def c_handshake(hc, hs, t0=1000):
+    t = t0
+    errs = []
+    for _ in range(40):
+        errs += c_pump(hc, hs, t)
+        t += 1_000_000
+        if errs or (p_conn_hs_complete(hc) == 1 and p_conn_hs_complete(hs) == 1):
+            break
+    return t, errs
+
+
+# key update round-trip and phases
+t = 1000
+hc_ku = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_ku = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+t, errs_ku = c_handshake(hc_ku, hs_ku)
+check("capi ku handshake", not errs_ku and p_conn_hs_complete(hs_ku) == 1)
+check("capi ku initial phase", p_conn_tx_phase(hc_ku) == 0 and p_conn_rx_phase(hs_ku) == 0)
+check("capi ku initiate", p_conn_key_update(hc_ku) == 0 and p_conn_tx_phase(hc_ku) == 1)
+check("capi ku write", p_conn_stream_write(hc_ku, 0, b"ku-data", 7, 1) == 0)
+t, _ = 1000, c_pump(hc_ku, hs_ku, t)
+kuout = (ctypes.c_ubyte * 64)()
+kn = p_conn_stream_read(hs_ku, 0, kuout, 64)
+check("capi ku data and rotation",
+      kn == 7 and bytes(kuout[:7]) == b"ku-data"
+      and p_conn_rx_phase(hs_ku) == 1 and p_conn_rx_ku_count(hs_ku) == 1)
+check("capi ku limit setter", p_conn_ku_limit(hc_ku, 1 << 20) == 0)
+p_conn_free(hc_ku)
+p_conn_free(hs_ku)
+
+# Retry
+t = 1000
+hc_rt = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_rt = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+rkey = b"0123456789abcdef0123456789abcdef"
+check("capi retry enable", p_conn_set_retry(hs_rt, 1, rkey, len(rkey)) == 0)
+n = p_conn_send(hc_rt, t, sendbuf, 65535)
+check("capi retry initial", n > 0)
+check("capi retry recv initial", p_conn_recv(hs_rt, bytes(sendbuf[:n]), n, t) == 0)
+rpn = p_conn_send(hs_rt, t, sendbuf, 65535)
+check("capi retry packet", rpn > 0 and (sendbuf[0] & 0x80) != 0)
+check("capi retry server waiting", p_conn_hs_complete(hs_rt) == 0)
+check("capi retry client accepts", p_conn_recv(hc_rt, bytes(sendbuf[:rpn]), rpn, t) == 0)
+t, errs_rt = c_handshake(hc_rt, hs_rt)
+check("capi retry handshake", not errs_rt and p_conn_hs_complete(hc_rt) == 1
+      and p_conn_hs_complete(hs_rt) == 1)
+p_conn_free(hc_rt)
+p_conn_free(hs_rt)
+
+# stateless reset generation/detection
+t, _ = 1000, None
+hc_sr = p_conn_new_client(1000, b"h3", 2, b"", 0, b"", 0, 0)
+hs_sr = p_conn_new_server_alpn(1000, cert, len(cert), key, len(key), b"h3", 2)
+c_handshake(hc_sr, hs_sr, 1000)
+rtok = (ctypes.c_ubyte * 16)()
+check("capi reset token", p_conn_reset_tok(hs_sr, rtok, 16) == 16)
+rsz = p_conn_reset(hs_sr, 100, None, 0)
+rs = (ctypes.c_ubyte * rsz)()
+check("capi reset build", rsz >= 21 and rsz < 100
+      and p_conn_reset(hs_sr, 100, rs, rsz) == rsz
+      and bytes(rs[rsz - 16:]) == bytes(rtok))
+check("capi reset auto setter", p_conn_reset_auto(hs_sr, 1) == 0)
+check("capi reset closes client",
+      p_conn_recv(hc_sr, bytes(rs), rsz, 1000) == 0 and p_conn_is_closing(hc_sr) == 1)
+p_conn_free(hc_sr)
+p_conn_free(hs_sr)
+
+# session resumption + 0-RTT accept/reject
+t = 1000
+hc_s0 = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_s0 = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+t, _ = c_handshake(hc_s0, hs_s0, t)
+for _ in range(6):
+    c_pump(hs_s0, hc_s0, t)
+    t += 1_000_000
+stsz = p_conn_session(hc_s0, None, 0)
+stbuf = (ctypes.c_ubyte * stsz)() if stsz > 0 else None
+check("capi session ticket captured", stsz > 84 and p_conn_session(hc_s0, stbuf, stsz) == stsz)
+sess = bytes(stbuf[:stsz]) if stsz > 0 else b""
+p_conn_free(hc_s0)
+p_conn_free(hs_s0)
+t = 1000
+hc_s1 = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_s1 = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+check("capi session ticket apply", p_conn_set_session(hc_s1, sess, len(sess), 1) == 0)
+check("capi early write", p_conn_stream_write(hc_s1, 0, b"early-capi", 10, 1) == 0)
+n = p_conn_send(hc_s1, t, sendbuf, 65535)
+check("capi early initial", n > 0 and p_conn_recv(hs_s1, bytes(sendbuf[:n]), n, t) == 0)
+# send client 0-RTT before server flight
+while True:
+    n0 = p_conn_send(hc_s1, t, sendbuf, 65535)
+    if n0 <= 0:
+        break
+    check("capi early 0-RTT recv", p_conn_recv(hs_s1, bytes(sendbuf[:n0]), n0, t) == 0)
+check("capi early sent flag", p_conn_early_sent(hc_s1) == 1)
+er = (ctypes.c_ubyte * 64)()
+en = p_conn_stream_read(hs_s1, 0, er, 64)
+check("capi 0-RTT accepted before handshake",
+      en == 10 and bytes(er[:10]) == b"early-capi" and p_conn_hs_complete(hs_s1) == 0)
+t, errs_s = c_handshake(hc_s1, hs_s1, t)
+check("capi 0-RTT handshake and accept status",
+      not errs_s and p_conn_early_status(hc_s1) == 2)
+p_conn_free(hc_s1)
+p_conn_free(hs_s1)
+# reject: different server ticket key
+t = 1000
+hc_s2 = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_s2 = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+altkey = b"f" * 32
+check("capi reject setup",
+      p_conn_set_session(hc_s2, sess, len(sess), 1) == 0
+      and p_conn_srv_tkey(hs_s2, altkey, 32) == 0)
+check("capi reject write", p_conn_stream_write(hc_s2, 0, b"early-rej", 9, 1) == 0)
+n = p_conn_send(hc_s2, t, sendbuf, 65535)
+p_conn_recv(hs_s2, bytes(sendbuf[:n]), n, t)
+for _ in range(3):
+    while True:
+        n0 = p_conn_send(hc_s2, t, sendbuf, 65535)
+        if n0 <= 0:
+            break
+        p_conn_recv(hs_s2, bytes(sendbuf[:n0]), n0, t)
+    while True:
+        n1 = p_conn_send(hs_s2, t, sendbuf, 65535)
+        if n1 <= 0:
+            break
+        p_conn_recv(hc_s2, bytes(sendbuf[:n1]), n1, t)
+t, _ = c_handshake(hc_s2, hs_s2, t)
+got_rej = bytearray()
+for _ in range(25):
+    c_pump(hc_s2, hs_s2, t)
+    t += 1_000_000
+    while True:
+        rn = p_conn_stream_read(hs_s2, 0, er, 64)
+        if rn <= 0:
+            break
+        got_rej += bytes(er[:rn])
+    if bytes(got_rej) == b"early-rej" and p_conn_stream_fin(hs_s2, 0) == 1:
+        break
+check("capi 0-RTT rejected fallback",
+      bytes(got_rej) == b"early-rej" and p_conn_stream_fin(hs_s2, 0) == 1
+      and p_conn_early_status(hc_s2) == 1)
+p_conn_free(hc_s2)
+p_conn_free(hs_s2)
 
 print(f"capi_smoke: {checks} checks, {len(failures)} failures")
 print(f"capi_smoke: RFC 9001 vectors A.1-A.5 + 3 cipher suites (AES-128-GCM, "

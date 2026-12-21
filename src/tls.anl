@@ -7,7 +7,7 @@
           ssl_error_want_write tls_event_send tls_event_secret tls_event_tp tls_event_alert
           tls_aes128_gcm_sha256 tls_aes256_gcm_sha384 tls_chacha20_poly1305))
   (import "util.anl"
-    (only buf_cstr b_ptr_at buf_out ffi_null ffi_i64_ptr))
+    (only buf_cstr b_ptr_at buf_out ffi_null ffi_i64_ptr buf_from_string b_set_len))
 
   (type struct tls_drive_res
     (field ok bool)
@@ -49,7 +49,7 @@
 
   (fn tls_setup_client
     (params (sni string) (alpn string) (ca_file string) (verify bool)
-            (tp_h i64) (tp_len u64))
+            (tp_h i64) (tp_len u64) (session string) (early bool) (ticket_key string))
     (ret i64)
     (effects io alloc)
     (let bi (call tls_bridge_new))
@@ -94,6 +94,7 @@
     (let ssl (unsafe (call ffi_i64_ptr si)))
     (unsafe (call.extern anquicossl tls_set_ctx bp ctx))
     (unsafe (call.extern anquicossl tls_set_ssl bp ssl))
+    (let sset (unsafe (call.extern anquicossl tls_client_session_setup bp)))
     (unsafe (call.extern anquicossl ssl_set_connect_state ssl))
     (if (gt (str.len sni) (const u64 0))
       (do
@@ -123,11 +124,18 @@
         (unsafe (call.extern anquicossl tls_free bp))
         (return (const i64 0)))
       (do))
+    (if (gt (str.len session) (const u64 0))
+      (do
+        (let sh (call buf_from_string session))
+        (let sp (unsafe (call b_ptr_at sh (const u64 0))))
+        (let ar (unsafe (call.extern anquicossl tls_apply_session bp sp (cast wrap i64 (str.len session)) (select early (const i32 1) (const i32 0)))))
+        (bytes.free sh))
+      (do))
     (return bi))
 
   (fn tls_setup_server
     (params (cert_file string) (key_file string) (alpn string)
-            (tp_h i64) (tp_len u64))
+            (tp_h i64) (tp_len u64) (ticket_key string))
     (ret i64)
     (effects io alloc)
     (if (gt (str.len alpn) (const u64 255))
@@ -182,6 +190,21 @@
     (let suitp (unsafe (call b_ptr_at suith (const u64 0))))
     (let sr (unsafe (call.extern anquicossl ssl_ctx_set_ciphersuites ctx suitp)))
     (bytes.free suith)
+    (unsafe (call.extern anquicossl tls_set_ctx bp ctx))
+    (if (eq (str.len ticket_key) (const u64 32))
+      (do
+        (let tkh (call buf_from_string ticket_key))
+        (let tkp (unsafe (call b_ptr_at tkh (const u64 0))))
+        (let tkr (unsafe (call.extern anquicossl tls_set_ticket_key bp tkp (const i64 32))))
+        (bytes.free tkh))
+      (do))
+    (let csok (unsafe (call.extern anquicossl tls_server_ctx_setup bp)))
+    (if (le csok (const i32 0))
+      (do
+        (unsafe (call.extern anquicossl ssl_ctx_free ctx))
+        (unsafe (call.extern anquicossl tls_free bp))
+        (return (const i64 0)))
+      (do))
     (let si (unsafe (call.extern anquicossl ssl_new ctx)))
     (if (eq si (const i64 0))
       (do
@@ -190,7 +213,6 @@
         (return (const i64 0)))
       (do))
     (let ssl (unsafe (call ffi_i64_ptr si)))
-    (unsafe (call.extern anquicossl tls_set_ctx bp ctx))
     (unsafe (call.extern anquicossl tls_set_ssl bp ssl))
     (unsafe (call.extern anquicossl ssl_set_accept_state ssl))
     (let disp_i (unsafe (call.extern anquicossl tls_dispatch_ptr bp)))
@@ -206,6 +228,7 @@
         (unsafe (call.extern anquicossl tls_free bp))
         (return (const i64 0)))
       (do))
+    (let sset2 (unsafe (call.extern anquicossl tls_server_session_setup bp)))
     (return bi))
 
   (fn tls_free_bridge
@@ -422,5 +445,41 @@
     (let dst (unsafe (call b_ptr_at out_h (const u64 0))))
     (let r (unsafe (call.extern anquicossl tls_alpn_copy bp dst n)))
     (if (le r (const i64 0)) (do (return (const u64 0))) (do))
+    (return (cast wrap u64 r)))
+
+  (fn tls_session_len
+    (params (bi i64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq bi (const i64 0)) (do (return (const u64 0))) (do))
+    (let bp (unsafe (call ffi_i64_ptr bi)))
+    (let n (unsafe (call.extern anquicossl tls_session_len bp)))
+    (if (le n (const i64 0)) (do (return (const u64 0))) (do))
+    (return (cast wrap u64 n)))
+
+  (fn tls_session_copy
+    (params (bi i64) (dst_h i64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq bi (const i64 0)) (do (return (const u64 0))) (do))
+    (let n (call tls_session_len bi))
+    (if (eq n (const u64 0)) (do (return (const u64 0))) (do))
+    (let tr (bytes.truncate dst_h (const u64 0)))
+    (let dok (bytes.reserve dst_h n))
+    (let bp (unsafe (call ffi_i64_ptr bi)))
+    (let dst (unsafe (call b_ptr_at dst_h (const u64 0))))
+    (let r (unsafe (call.extern anquicossl tls_session_copy bp dst (cast wrap i64 n))))
+    (if (le r (const i64 0)) (do (return (const u64 0))) (do))
+    (let sl (call b_set_len dst_h (cast wrap u64 r)))
+    (return (if sl (cast wrap u64 r) (const u64 0))))
+
+  (fn tls_early_status
+    (params (bi i64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq bi (const i64 0)) (do (return (const u64 0))) (do))
+    (let bp (unsafe (call ffi_i64_ptr bi)))
+    (let r (unsafe (call.extern anquicossl tls_early_data_status bp)))
+    (if (lt r (const i32 0)) (do (return (const u64 0))) (do))
     (return (cast wrap u64 r)))
 )

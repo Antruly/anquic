@@ -89,15 +89,37 @@ both accept).  The remaining 10 are classified:
 These are intentionally outside the current implementation and are not
 claimed as compliant:
 
-- **0-RTT packets** are not processed (packet type 0x1 is ignored); there is no
-  early-data API.
-- **Server-side Retry** generation and token validation are not implemented.
-  The client verifies Retry integrity tags and updates its DCID/token.
-- **Stateless reset generation** by servers is not implemented; clients detect
-  a stateless reset using the peer's advertised reset token.
-- **Key update** supports the local transmit-side rotation primitive
-  (`conn_tx_key_update`), but receive-side key-phase tracking/rotation is not
-  automatically driven by the connection state machine.
+- **0-RTT / session resumption** (ANQ-1): TLS session tickets are captured via
+  OpenSSL's new-session callback and exposed as a bundle with remembered peer
+  transport parameters (`conn_session_into` / `conn_set_session_ticket`,
+  `anq_conn_session_ticket` / `anq_conn_set_session_ticket`).  Clients may send
+  0-RTT (long header type 0x1, level 3, application PN space) before the
+  server flight; servers accept early data through OpenSSL QUIC early-data
+  keys, and rejected early data is discarded and retransmitted in 1-RTT
+  (`conn_early_data_status`, `conn_early_data_sent`).  NewSessionTicket
+  capture is tested in `tests/feature_test.anl` and `tests/capi_smoke.py`.
+- **Server-side Retry** (ANQ-1): when enabled with `conn_set_retry`, servers
+  issue an RFC 9001 5.8 Retry bound to the original DCID and a version-bound
+  HMAC-SHA256 token carrying ODCID/Retry SCID/timestamp; clients verify the
+  tag, switch Initial keys to the Retry SCID (RFC 9001 5.2), preserve packet
+  numbers (RFC 9000 17.2.5.3), accept at most one Retry, and resend
+  ClientHello.  Invalid/expired tokens or mismatched destination CIDs are
+  dropped without initializing TLS.
+- **Stateless reset generation** (ANQ-1): `conn_stateless_reset` and
+  `anq_conn_stateless_reset` build resets ending in the local reset token,
+  shorter than the triggering datagram and at least 21 bytes; servers can
+  auto-enqueue a reset on undecryptable short-header packets
+  (`conn_set_stateless_reset_auto`).  Clients validate the short-header fixed
+  bit and token suffix (`reset_token_eq`).
+- **Key update** (ANQ-1): transmit updates require a confirmed handshake and an
+  acknowledgement of the previous phase (RFC 9001 6.1-6.2), flip the phase bit,
+  and auto-trigger at the configurable AEAD packet limit (`2^23` default).
+  Receive side tracks key phase, derives/caches the next epoch while preserving
+  the original HP key (`cipher_clone_next`), keeps the previous epoch for
+  reordered packets, rejects a new phase older than current-phase packets or
+  before handshake confirmation with `KEY_UPDATE_ERROR`, and enforces the
+  receive AEAD limit (`AEAD_LIMIT_REACHED`).  Multiple consecutive updates are
+  covered by `tests/feature_test.anl` and `tests/capi_smoke.py`.
 - **Connection ID rotation/migration** is not implemented: the endpoint sends
   its single initial CID, counts received `NEW_CONNECTION_ID` frames up to the
   active CID limit, and does not retain alternate peer CIDs or initiate path

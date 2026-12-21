@@ -29,7 +29,12 @@
           stream_fin conn_close_app close conn_free conn_tx_key_update
           conn_tx_traffic_secret conn_rx_traffic_secret
           conn_send_buf conn_local_cid_into conn_peer_cid_into
-          conn_tx_traffic_secret_into conn_rx_traffic_secret_into))
+          conn_tx_traffic_secret_into conn_rx_traffic_secret_into
+          conn_set_session_ticket conn_session_into conn_early_data_status
+          conn_early_data_sent conn_set_server_ticket_key conn_set_retry
+          conn_stateless_reset conn_local_reset_token conn_set_stateless_reset_auto
+          conn_rx_key_phase conn_tx_key_phase conn_rx_key_update_count
+          conn_set_key_update_limit))
   (import "frame.anl"
     (only frame_parse frame_ack_eliciting frame_allowed
           frame_put_padding frame_put_ping frame_put_ack_header frame_put_ack_range
@@ -2156,5 +2161,204 @@
     (let r (call capi_conn_emit_into th n out cap))
     (bytes.free th)
     (return r))
+
+
+  ;; ---- ANQ-1: session resumption, 0-RTT, Retry, stateless reset, key update ----
+
+  (fn anq_conn_set_session_ticket
+    (params (c i64) (ticket u64) (len u64) (early i32))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (or (eq len (const u64 0)) (eq ticket (const u64 0)))
+      (do (return (const i32 -1)))
+      (do))
+    (let h (call capi_in_bytes ticket len))
+    (let sv (call capi_view h len))
+    (let ok (call conn_set_session_ticket (call capi_conn_inner c) sv (ne early (const i32 0))))
+    (bytes.free h)
+    (if ok (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_session_ticket
+    (params (c i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (let th (call buf_out (const u64 4096)))
+    (let n (call conn_session_into (call capi_conn_inner c) th))
+    (let r (call capi_conn_emit_into th n out cap))
+    (bytes.free th)
+    (return r))
+
+  (fn anq_conn_early_data_status
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_early_data_status (call capi_conn_inner c)))))
+
+  (fn anq_conn_early_data_sent
+    (params (c i64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (return (select (call conn_early_data_sent (call capi_conn_inner c))
+      (const i32 1) (const i32 0))))
+
+  (fn anq_conn_set_server_ticket_key
+    (params (c i64) (key u64) (len u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (or (ne len (const u64 32)) (eq key (const u64 0)))
+      (do (return (const i32 -1)))
+      (do))
+    (let h (call capi_in_bytes key len))
+    (let sv (call capi_view h len))
+    (let ok (call conn_set_server_ticket_key (call capi_conn_inner c) sv))
+    (bytes.free h)
+    (if ok (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_retry
+    (params (c i64) (enable i32) (key u64) (len u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (or (and (gt len (const u64 0)) (eq key (const u64 0)))
+            (gt len (const u64 64)))
+      (do (return (const i32 -1)))
+      (do))
+    (let kh (if (gt len (const u64 0)) (call capi_in_bytes key len) (const i64 0)))
+    (let sv (if (ne kh (const i64 0)) (call capi_view kh len) ""))
+    (let ok (call conn_set_retry (call capi_conn_inner c) (ne enable (const i32 0)) sv))
+    (if (ne kh (const i64 0)) (do (bytes.free kh)) (do))
+    (if ok (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_stateless_reset
+    (params (c i64) (trigger_len u64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (let rs (call conn_stateless_reset (call capi_conn_inner c) trigger_len))
+    (let rl (str.len rs))
+    (if (eq rl (const u64 0))
+      (do (return (const i64 0)))
+      (do))
+    (if (eq out (const u64 0))
+      (do (return (cast wrap i64 rl)))
+      (do))
+    (if (lt cap rl)
+      (do (return (const i64 -2)))
+      (do))
+    (let bh (call buf_from_string rs))
+    (let ok (call capi_copy_out bh (const u64 0) rl out))
+    (bytes.free bh)
+    (if ok (do (return (cast wrap i64 rl))) (do))
+    (return (const i64 -1)))
+
+  (fn anq_conn_local_reset_token
+    (params (c i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (let tok (call conn_local_reset_token (call capi_conn_inner c)))
+    (let tl (str.len tok))
+    (if (eq tl (const u64 0))
+      (do (return (const i64 0)))
+      (do))
+    (if (eq out (const u64 0))
+      (do (return (cast wrap i64 tl)))
+      (do))
+    (if (lt cap tl)
+      (do (return (const i64 -2)))
+      (do))
+    (let bh (call buf_from_string tok))
+    (let ok (call capi_copy_out bh (const u64 0) tl out))
+    (bytes.free bh)
+    (if ok (do (return (cast wrap i64 tl))) (do))
+    (return (const i64 -1)))
+
+  (fn anq_conn_set_stateless_reset_auto
+    (params (c i64) (enable i32))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_stateless_reset_auto (call capi_conn_inner c) (ne enable (const i32 0)))
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_rx_key_phase
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_rx_key_phase (call capi_conn_inner c)))))
+
+  (fn anq_conn_tx_key_phase
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_tx_key_phase (call capi_conn_inner c)))))
+
+  (fn anq_conn_rx_key_update_count
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_rx_key_update_count (call capi_conn_inner c)))))
+
+  (fn anq_conn_set_key_update_limit
+    (params (c i64) (limit u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_key_update_limit (call capi_conn_inner c) limit)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
 
 )

@@ -43,7 +43,7 @@ define build_anl
 	$(CLANG) $(3) $(2).ll $(BRIDGE) $(SHIM) $(OSSL_INC) $(ANL_OSSL_LIBS) -o $(2)
 endef
 
-TEST_ANL := tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/split_test.anl tests/fuzz_test.anl tests/oracle_tool.anl
+TEST_ANL := tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/split_test.anl tests/fuzz_test.anl tests/oracle_tool.anl tests/feature_test.anl
 BENCH_ANL := tests/bench/bench_anquic.anl
 
 check: $(SRCS) $(TEST_ANL)
@@ -58,7 +58,7 @@ check: $(SRCS) $(TEST_ANL)
 	fi
 	@rm -f $(BUILD)/check.ll
 
-build: prepare $(BUILD)/anquic $(BUILD)/vectors_test $(BUILD)/logic_test $(BUILD)/conn_test $(BUILD)/split_test $(BUILD)/fuzz_test $(BUILD)/oracle_tool
+build: prepare $(BUILD)/anquic $(BUILD)/vectors_test $(BUILD)/logic_test $(BUILD)/conn_test $(BUILD)/split_test $(BUILD)/fuzz_test $(BUILD)/oracle_tool $(BUILD)/feature_test
 
 build-baseline: prepare $(BUILD)/bench_anquic_baseline
 
@@ -82,6 +82,9 @@ $(BUILD)/fuzz_test: tests/fuzz_test.anl $(SRCS) $(FFI_DEPS) | prepare
 
 $(BUILD)/oracle_tool: tests/oracle_tool.anl $(SRCS) $(FFI_DEPS) | prepare
 	$(call build_anl,tests/oracle_tool.anl,$@,$(NATIVE_FLAGS))
+
+$(BUILD)/feature_test: tests/feature_test.anl $(SRCS) $(FFI_DEPS) | prepare
+	$(call build_anl,tests/feature_test.anl,$@,$(NATIVE_FLAGS))
 
 $(BUILD)/oracle: tests/diff/oracle.c | prepare
 	$(CC) -O2 $(NGTCP2_INC) $(OSSL_INC) tests/diff/oracle.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@

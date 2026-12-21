@@ -507,6 +507,43 @@ int64_t anq_conn_tx_traffic_secret(anq_conn c, uint64_t level,
 int64_t anq_conn_rx_traffic_secret(anq_conn c, uint64_t level,
                                    uint8_t *out, uint64_t cap);
 
+
+/* ---- session resumption / 0-RTT / Retry / stateless reset / key update ---- */
+
+/* Install a serialized TLS session ticket (or the bundle returned by
+ * anq_conn_session_ticket) before the client's first handshake flight.
+ * early != 0 attempts 0-RTT if the ticket permits it. */
+int32_t anq_conn_set_session_ticket(anq_conn c, const uint8_t *ticket,
+                                    uint64_t len, int early);
+/* Copy the latest session ticket bundle (TLS session + remembered peer
+ * transport parameters) as produced for a client after handshake.  out ==
+ * NULL performs a size query. */
+int64_t anq_conn_session_ticket(anq_conn c, uint8_t *out, uint64_t cap);
+/* 0-RTT status: 0 not sent/unsupported, 1 rejected, 2 accepted. */
+int64_t anq_conn_early_data_status(anq_conn c);
+int32_t anq_conn_early_data_sent(anq_conn c);
+/* Server-only: stable 32-byte TLS ticket key (must be set before the first
+ * Initial packet; an application-wide default is used otherwise). */
+int32_t anq_conn_set_server_ticket_key(anq_conn c, const uint8_t *key,
+                                       uint64_t len);
+/* Server-only: require address validation via Retry with HMAC key material
+ * (empty key derives a random per-connection key). */
+int32_t anq_conn_set_retry(anq_conn c, int enable, const uint8_t *key,
+                           uint64_t len);
+/* Build a stateless reset datagram shorter than trigger_len (0 if too
+ * short).  out == NULL performs a size query. */
+int64_t anq_conn_stateless_reset(anq_conn c, uint64_t trigger_len,
+                                 uint8_t *out, uint64_t cap);
+int64_t anq_conn_local_reset_token(anq_conn c, uint8_t *out, uint64_t cap);
+int32_t anq_conn_set_stateless_reset_auto(anq_conn c, int enable);
+/* Receive/transmit key phase and completed receive key updates. */
+int64_t anq_conn_rx_key_phase(anq_conn c);
+int64_t anq_conn_tx_key_phase(anq_conn c);
+int64_t anq_conn_rx_key_update_count(anq_conn c);
+/* Packets per key before automatic transmit key update / receive limit
+ * check (0 disables the limit; default 2^23). */
+int32_t anq_conn_set_key_update_limit(anq_conn c, uint64_t limit);
+
 #ifdef __cplusplus
 }
 #endif

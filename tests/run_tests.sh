@@ -17,6 +17,7 @@ run ./build/vectors_test
 run ./build/conn_test
 run ./build/split_test
 run ./build/fuzz_test
+run ./build/feature_test
 if [ -x build/oracle ] && [ -x build/oracle_tool ]; then
   run python3 tests/diff_test.py
 else

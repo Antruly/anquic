@@ -319,6 +319,55 @@
       (effects alloc)
       (unwind none))
 
+    (fn tls_client_session_setup
+      (symbol "anquic_tls_client_session_setup")
+      (params (b (ptr c-void)))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn tls_server_session_setup
+      (symbol "anquic_tls_server_session_setup")
+      (params (b (ptr c-void)))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn tls_server_ctx_setup
+      (symbol "anquic_tls_server_ctx_setup")
+      (params (b (ptr c-void)))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn tls_set_ticket_key
+      (symbol "anquic_tls_set_ticket_key")
+      (params (b (ptr c-void)) (key (ptr-const c-void)) (len c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn tls_apply_session
+      (symbol "anquic_tls_apply_session")
+      (params (b (ptr c-void)) (data (ptr-const c-void)) (len c-int64) (early c-int32))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn tls_session_len
+      (symbol "anquic_tls_session_len")
+      (params (b (ptr c-void)))
+      (ret c-int64)
+      (effects pure)
+      (unwind none))
+    (fn tls_session_copy
+      (symbol "anquic_tls_session_copy")
+      (params (b (ptr c-void)) (dst (ptr c-void)) (cap c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn tls_early_data_status
+      (symbol "anquic_tls_early_data_status")
+      (params (b (ptr c-void)))
+      (ret c-int32)
+      (effects pure)
+      (unwind none))
+
     (fn buf_append
       (symbol "anquic_buf_append")
       (params (dst c-int64) (src c-int64) (src_off c-int64) (n c-int64))

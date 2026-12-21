@@ -19,6 +19,10 @@
 #include <time.h>
 
 #include <openssl/ssl.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/core_names.h>
+#include <openssl/tls1.h>
 
 /* Layout of AnLang's `bytes` handle header (emitted by the compiler). */
 typedef struct AnqBytesHdr {
@@ -211,9 +215,9 @@ typedef struct AnqTlsBridge {
   void *ctx;
   void *ssl;
   AnqDispatch dispatch[7];
-  const uint8_t *rx_ptr[3];
-  size_t rx_len[3];
-  size_t rx_off[3];
+  const uint8_t *rx_ptr[4];
+  size_t rx_len[4];
+  size_t rx_off[4];
   int32_t rx_level;
   int32_t tx_level;
   AnqTlsEvent *events;
@@ -221,6 +225,11 @@ typedef struct AnqTlsBridge {
   size_t ev_cap;
   uint8_t *alpn_list;
   size_t alpn_len;
+  uint8_t *session;
+  size_t session_len;
+  int32_t early_enabled;
+  uint8_t ticket_key[32];
+  int32_t ticket_key_set;
 } AnqTlsBridge;
 
 /* Server-side ALPN selection is delegated to OpenSSL's
@@ -323,6 +332,7 @@ void anquic_tls_free(void *vp) {
   for (size_t i = 0; i < b->ev_count; ++i) free(b->events[i].data);
   free(b->events);
   free(b->alpn_list);
+  free(b->session);
   free(b);
 }
 
@@ -388,6 +398,160 @@ int64_t anquic_tls_dispatch_ptr(void *vp) {
   return b ? (int64_t)(uintptr_t)&b->dispatch[0] : 0;
 }
 
+/* ---- TLS session tickets / early data (RFC 8446, RFC 9001 4.6) ---- */
+
+static void anquic_bridge_set_session(AnqTlsBridge *b, const uint8_t *data,
+                                      size_t len) {
+  uint8_t *copy = NULL;
+  if (len) {
+    copy = (uint8_t *)malloc(len);
+    if (!copy) return;
+    memcpy(copy, data, len);
+  }
+  free(b->session);
+  b->session = copy;
+  b->session_len = len;
+}
+
+static int anquic_new_session_cb(SSL *ssl, SSL_SESSION *sess) {
+  AnqTlsBridge *b = (AnqTlsBridge *)SSL_get_app_data(ssl);
+  if (!b || !sess) return 0;
+  int len = i2d_SSL_SESSION(sess, NULL);
+  if (len <= 0) return 0;
+  unsigned char *buf = (unsigned char *)malloc((size_t)len);
+  if (!buf) return 0;
+  unsigned char *p = buf;
+  if (i2d_SSL_SESSION(sess, &p) != len) {
+    free(buf);
+    return 0;
+  }
+  anquic_bridge_set_session(b, buf, (size_t)len);
+  free(buf);
+  return 0;
+}
+
+static uint8_t anquic_default_ticket_name[16];
+static uint8_t anquic_default_ticket_key[32];
+static int anquic_default_ticket_init = 0;
+
+static void anquic_ensure_default_ticket_key(void) {
+  if (anquic_default_ticket_init) return;
+  if (RAND_bytes(anquic_default_ticket_key, 32) != 1 ||
+      RAND_bytes(anquic_default_ticket_name, 16) != 1) {
+    memset(anquic_default_ticket_key, 0x5a, 32);
+    memset(anquic_default_ticket_name, 0x3c, 16);
+  }
+  anquic_default_ticket_init = 1;
+}
+
+static int anquic_ticket_key_cb(SSL *ssl, unsigned char *key_name,
+                                unsigned char *iv, EVP_CIPHER_CTX *cctx,
+                                EVP_MAC_CTX *hctx, int enc) {
+  AnqTlsBridge *b = (AnqTlsBridge *)SSL_get_app_data(ssl);
+  anquic_ensure_default_ticket_key();
+  const uint8_t *key = anquic_default_ticket_key;
+  const uint8_t *name = anquic_default_ticket_name;
+  if (b && b->ticket_key_set) {
+    key = b->ticket_key;
+    name = b->ticket_key;
+  }
+  if (enc == 1) {
+    memcpy(key_name, name, 16);
+    if (RAND_bytes(iv, 16) != 1) return 0;
+  } else {
+    if (memcmp(key_name, name, 16) != 0) return 0;
+  }
+  if (!EVP_CipherInit_ex(cctx, EVP_aes_256_cbc(), NULL, key, iv, enc))
+    return 0;
+  OSSL_PARAM params[2];
+  params[0] = OSSL_PARAM_construct_utf8_string("digest", "SHA256", 0);
+  params[1] = OSSL_PARAM_construct_end();
+  if (!EVP_MAC_init(hctx, key, 32, params)) return 0;
+  return 1;
+}
+
+int32_t anquic_tls_client_session_setup(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !b->ctx || !b->ssl) return 0;
+  SSL_CTX *ctx = (SSL_CTX *)b->ctx;
+  SSL *ssl = (SSL *)b->ssl;
+  SSL_set_app_data(ssl, b);
+  SSL_CTX_set_session_cache_mode(
+      ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+  SSL_CTX_sess_set_new_cb(ctx, anquic_new_session_cb);
+  return 1;
+}
+
+int32_t anquic_tls_server_ctx_setup(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !b->ctx) return 0;
+  SSL_CTX *ctx = (SSL_CTX *)b->ctx;
+  SSL_CTX_set_max_early_data(ctx, UINT32_MAX);
+  SSL_CTX_set_options(ctx, SSL_OP_NO_ANTI_REPLAY);
+  if (!SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx, anquic_ticket_key_cb))
+    return 0;
+  return 1;
+}
+
+int32_t anquic_tls_server_session_setup(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !b->ctx || !b->ssl) return 0;
+  SSL_CTX *ctx = (SSL_CTX *)b->ctx;
+  SSL *ssl = (SSL *)b->ssl;
+  SSL_set_app_data(ssl, b);
+  SSL_CTX_set_max_early_data(ctx, UINT32_MAX);
+  SSL_CTX_set_options(ctx, SSL_OP_NO_ANTI_REPLAY);
+  if (!SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx, anquic_ticket_key_cb))
+    return 0;
+  SSL_set_quic_tls_early_data_enabled(ssl, 1);
+  return 1;
+}
+
+int32_t anquic_tls_set_ticket_key(void *vp, const uint8_t *key,
+                                  int64_t len) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !key || len != 32) return 0;
+  memcpy(b->ticket_key, key, 32);
+  b->ticket_key_set = 1;
+  return 1;
+}
+
+int32_t anquic_tls_apply_session(void *vp, const uint8_t *data, int64_t len,
+                                 int32_t enable_early) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !b->ssl || !data || len <= 0) return 0;
+  const unsigned char *p = data;
+  SSL_SESSION *sess = d2i_SSL_SESSION(NULL, &p, (long)len);
+  if (!sess) return 0;
+  int ok = SSL_set_session((SSL *)b->ssl, sess);
+  int early = 0;
+  if (ok && enable_early && SSL_SESSION_get_max_early_data(sess) > 0) {
+    early = SSL_set_quic_tls_early_data_enabled((SSL *)b->ssl, 1);
+    if (early) b->early_enabled = 1;
+  }
+  SSL_SESSION_free(sess);
+  return (ok == 1) ? 1 : 0;
+}
+
+int64_t anquic_tls_session_len(void *vp) {
+  const AnqTlsBridge *b = (const AnqTlsBridge *)vp;
+  return b ? (int64_t)b->session_len : 0;
+}
+
+int64_t anquic_tls_session_copy(void *vp, uint8_t *dst, int64_t cap) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b) return 0;
+  if (!dst || cap < 0 || (uint64_t)cap < b->session_len) return -1;
+  if (b->session_len && dst) memcpy(dst, b->session, b->session_len);
+  return (int64_t)b->session_len;
+}
+
+int32_t anquic_tls_early_data_status(void *vp) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !b->ssl) return 0;
+  return (int32_t)SSL_get_early_data_status((SSL *)b->ssl);
+}
+
 
 
 
@@ -397,7 +561,7 @@ int64_t anquic_tls_dispatch_ptr(void *vp) {
 void anquic_tls_set_rx(void *vp, int32_t level, const uint8_t *data,
                        int64_t len) {
   AnqTlsBridge *b = (AnqTlsBridge *)vp;
-  if (!b || level < 0 || level > 2) return;
+  if (!b || level < 0 || level > 3) return;
   b->rx_ptr[level] = data;
   b->rx_len[level] = len > 0 ? (size_t)len : 0;
   b->rx_off[level] = 0;
@@ -405,7 +569,7 @@ void anquic_tls_set_rx(void *vp, int32_t level, const uint8_t *data,
 
 int64_t anquic_tls_rx_consumed(void *vp, int32_t level) {
   AnqTlsBridge *b = (AnqTlsBridge *)vp;
-  if (!b || level < 0 || level > 2) return 0;
+  if (!b || level < 0 || level > 3) return 0;
   return (int64_t)b->rx_off[level];
 }
 
@@ -429,7 +593,7 @@ int32_t anquic_cb_recv(void *vp, void *buf_out, void *len_out) {
   if (!b) return 0;
   int lvl = b->rx_level;
   if (lvl < 0) lvl = 0;
-  if (lvl > 2) lvl = 2;
+  if (lvl > 3) lvl = 3;
   const uint8_t *p = b->rx_ptr[lvl];
   size_t rem = b->rx_len[lvl] > b->rx_off[lvl] ? b->rx_len[lvl] - b->rx_off[lvl] : 0;
   if (p && rem) p += b->rx_off[lvl];
@@ -444,7 +608,7 @@ int32_t anquic_cb_release(void *vp, int64_t released) {
   if (!b) return 0;
   int lvl = b->rx_level;
   if (lvl < 0) lvl = 0;
-  if (lvl > 2) lvl = 2;
+  if (lvl > 3) lvl = 3;
   size_t n = released > 0 ? (size_t)released : 0;
   b->rx_off[lvl] += n;
   if (b->rx_off[lvl] > b->rx_len[lvl]) b->rx_off[lvl] = b->rx_len[lvl];
@@ -455,13 +619,14 @@ int32_t anquic_cb_secret(void *vp, uint32_t level, int32_t dir,
                          const uint8_t *secret, int64_t len) {
   AnqTlsBridge *b = (AnqTlsBridge *)vp;
   if (!b) return 0;
-  /* OSSL levels: EARLY=1, HANDSHAKE=2, APPLICATION=3 -> QUIC 1, 2. */
+  /* OSSL levels: NONE=0, EARLY=1, HANDSHAKE=2, APPLICATION=3.
+     anquic levels: 0 Initial, 1 Handshake, 2 1-RTT, 3 0-RTT. */
   int32_t qlvl = 0;
   if (level == 2) qlvl = 1;
   else if (level == 3) qlvl = 2;
-  else if (level == 1) qlvl = 0; /* 0-RTT handled at app level in this impl */
+  else if (level == 1) qlvl = 3;
   if (dir == 0) b->rx_level = qlvl;
-  else b->tx_level = qlvl;
+  else if (qlvl != 3) b->tx_level = qlvl;
   return anquic_ev_push(b, ANQ_TLS_EV_SECRET, qlvl, dir, 0, secret,
                         len > 0 ? (size_t)len : 0);
 }

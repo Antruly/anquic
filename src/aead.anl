@@ -42,6 +42,7 @@
   (fn o_outl (params) (ret u64) (effects) (return (const u64 144)))
   (fn o_zero (params) (ret u64) (effects) (return (const u64 160)))
   (fn o_hpout (params) (ret u64) (effects) (return (const u64 176)))
+  (fn o_hpkey (params) (ret u64) (effects) (return (const u64 288)))
 
   (fn hash_len_kind
     (params (kind u64))
@@ -345,6 +346,11 @@
     (let s5 (call b_set_u64 h (call o_owns_hp) (const u64 1)))
     (let ivp (unsafe (call b_ptr_at iv_h iv_off)))
     (let s6 (unsafe (call b_write_ptr h (call o_iv) ivp (const u64 12))))
+    ;; Preserve the raw header-protection key for key-update cloning.
+    (let hpp (unsafe (call b_ptr_at hp_h hp_off)))
+    (let s6b (if (eq hp_h h)
+      (const bool true)
+      (unsafe (call b_write_ptr h (call o_hpkey) hpp (call key_len_kind kind)))))
     (let zf (call b_set_i64 h (call o_fast) (const i64 0)))
     (let fi (unsafe (call.extern anquicossl fast_init
       h key_h (cast wrap i64 key_off) (cast wrap i32 kind)
@@ -651,6 +657,48 @@
     (ret u8)
     (effects io alloc)
     (return (call b_get_u8 h (add (call o_hpout) idx))))
+
+  ;; Clone a cipher with the next key update epoch while keeping the same
+  ;; header-protection key (RFC 9001 6.1).  Used by receive-side rotation.
+  (fn cipher_clone_next
+    (params (src i64))
+    (ret i64)
+    (effects io alloc)
+    (if (not (call cipher_is_ready src))
+      (do (return (const i64 0)))
+      (do))
+    (let kind (call cipher_kind src))
+    (let md384 (eq kind (call cipher_aes256)))
+    (let sl (call b_get_u64 src (call o_sec_len)))
+    (let kl (call key_len_kind kind))
+    (let is_tx (ne (call b_get_u64 src (call o_tx)) (const u64 0)))
+    (let next_sec (call buf_new (const u64 48)))
+    (let ku_ok (call hkdf_expand_label md384 src (call o_secret) sl "quic ku" next_sec (const u64 0) sl))
+    (let keyh (call buf_new (const u64 32)))
+    (let ivh (call buf_new (const u64 12)))
+    (let k_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl "quic key" keyh (const u64 0) kl))
+    (let i_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl "quic iv" ivh (const u64 0) (const u64 12)))
+    (let h (call cipher_new))
+    (let ok (const bool false))
+    (if (and ku_ok (and k_ok i_ok))
+      (do
+        (let iok (call cipher_init_raw_handles kind is_tx keyh (const u64 0) ivh (const u64 0)
+                    src (call o_hpkey) h))
+        (if iok
+          (do
+            (let ss0 (call b_set_u64 h (call o_sec_len) sl))
+            (let sp (unsafe (call b_ptr_at next_sec (const u64 0))))
+            (let ss1 (unsafe (call b_write_ptr h (call o_secret) sp sl)))
+            (set ok (const bool true)))
+          (do (call cipher_free h))))
+      (do (call cipher_free h)))
+    (bytes.free next_sec)
+    (bytes.free keyh)
+    (bytes.free ivh)
+    (if ok
+      (do (return h))
+      (do))
+    (return (const i64 0)))
 
   ;; ---- key update (RFC 9001 6.1): keeps HP key, rotates AEAD key/IV/secret ----
 

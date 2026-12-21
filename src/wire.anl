@@ -34,7 +34,7 @@
           cipher_seal_payload cipher_open_payload retry_tag cipher_kind
           cipher_seal_short8 cipher_seal_long8 cipher_seal_short8_fast
           cipher_seal_long8_init cipher_open_packet_long0
-          cipher_open_packet_short0))
+          cipher_open_packet_short0 hmac_out_len))
 
   ;; ---- packet header structure ----
 
@@ -1029,6 +1029,126 @@
     (call tp_put_int h (call tp_active_connection_id_limit) (const u64 8))
     (call tp_put_bytes h (call tp_initial_scid) scid)
     (return (const unit)))
+
+  ;; ---- Retry tokens and stateless reset token derivation ----
+
+  (type struct retry_token_res
+    (field ok bool)
+    (field odcid string)
+    (field scid string)
+    (field issued u64))
+
+  ;; Self-contained Retry token: tag(1), version(4 BE), odcid_len(1),
+  ;; odcid, scid_len(1), scid, issued_ns(8 BE), HMAC-SHA256 truncated to 32.
+  ;; The token is opaque to clients (RFC 9000 8.1.3); binding the version
+  ;; prevents cross-version token reuse (RFC 9369 4.1).
+  (fn retry_token_build
+    (params (key string) (version u64) (odcid string) (scid string) (now u64))
+    (ret string)
+    (effects io alloc)
+    (if (or (gt (str.len odcid) (const u64 20)) (gt (str.len scid) (const u64 20)))
+      (do (return ""))
+      (do))
+    (let h (call buf_out (const u64 128)))
+    (let a0 (bytes.append_u8 h (const u32 1)))
+    (call be_u32_put_buf h version)
+    (let a1 (bytes.append_u8 h (cast wrap u32 (str.len odcid))))
+    (let a2 (bytes.append_str h odcid))
+    (let a3 (bytes.append_u8 h (cast wrap u32 (str.len scid))))
+    (let a4 (bytes.append_str h scid))
+    (call be_u64_put_buf h now)
+    (let blen (bytes.len h))
+    (let kh (call buf_from_string key))
+    (let tagh (call buf_new (const u64 32)))
+    (let ok (call hmac_out_len (const bool false) kh (const u64 0) (str.len key)
+              h (const u64 0) blen tagh (const u64 0) (const u64 32)))
+    (bytes.free kh)
+    (if (not ok)
+      (do (bytes.free tagh) (bytes.free h) (return ""))
+      (do))
+    (let ap (call b_append_bytes h tagh (const u64 0) (const u64 32)))
+    (bytes.free tagh)
+    (return (call b_take_string h)))
+
+  (fn retry_token_bad
+    (params)
+    (ret retry_token_res)
+    (effects)
+    (return (make retry_token_res (field ok (const bool false)) (field odcid "")
+              (field scid "") (field issued (const u64 0)))))
+
+  (fn retry_token_verify
+    (params (key string) (token string) (version u64) (now u64) (max_age_ns u64))
+    (ret retry_token_res)
+    (effects io alloc)
+    (let tl (str.len token))
+    (if (lt tl (const u64 43)) (do (return (call retry_token_bad))) (do))
+    (if (ne (cast wrap u64 (call rd_u8 token (const u64 0))) (const u64 1))
+      (do (return (call retry_token_bad))) (do))
+    (let ver (call rd_u32_be token (const u64 1)))
+    (if (ne ver version) (do (return (call retry_token_bad))) (do))
+    (let p (const u64 5))
+    (let olen (cast wrap u64 (call rd_u8 token p)))
+    (if (gt olen (const u64 20)) (do (return (call retry_token_bad))) (do))
+    (set p (add p (const u64 1)))
+    (if (gt (add p olen) (sub tl (const u64 33))) (do (return (call retry_token_bad))) (do))
+    (let ooff p)
+    (set p (add p olen))
+    (let slen (cast wrap u64 (call rd_u8 token p)))
+    (if (gt slen (const u64 20)) (do (return (call retry_token_bad))) (do))
+    (set p (add p (const u64 1)))
+    (if (ne (add (add p slen) (const u64 40)) tl) (do (return (call retry_token_bad))) (do))
+    (let soff p)
+    (set p (add p slen))
+    (let issued (call rd_u64_be token p))
+    (if (gt issued now) (do (return (call retry_token_bad))) (do))
+    (if (and (gt max_age_ns (const u64 0)) (gt (sub now issued) max_age_ns))
+      (do (return (call retry_token_bad))) (do))
+    (let body_len (sub tl (const u64 32)))
+    (let kh (call buf_from_string key))
+    (let bh (call buf_from_string token))
+    (let tagh (call buf_new (const u64 32)))
+    (let hok (call hmac_out_len (const bool false) kh (const u64 0) (str.len key)
+                bh (const u64 0) body_len tagh (const u64 0) (const u64 32)))
+    (let diff (const u64 0))
+    (if hok
+      (do
+        (let i (const u64 0))
+        (while (lt i (const u64 32))
+          (do
+            (let a (call b_get_u8 tagh i))
+            (let b (call rd_u8 token (add body_len i)))
+            (set diff (bor diff (bxor (cast wrap u64 a) (cast wrap u64 b))))
+            (set i (add i (const u64 1))))))
+      (do (set diff (const u64 1))))
+    (bytes.free kh)
+    (bytes.free bh)
+    (bytes.free tagh)
+    (if (ne diff (const u64 0))
+      (do (return (call retry_token_bad)))
+      (do))
+    (let odcid (str.slice token ooff olen))
+    (let scid (str.slice token soff slen))
+    (return (make retry_token_res (field ok (const bool true))
+                    (field odcid odcid) (field scid scid) (field issued issued))))
+
+  ;; Stateless reset token derivation (HMAC-SHA256(secret, cid)[0..16]).
+  (fn reset_token_derive
+    (params (secret string) (cid string))
+    (ret string)
+    (effects io alloc)
+    (let kh (call buf_from_string secret))
+    (let ch (call buf_from_string cid))
+    (let out (call buf_new (const u64 16)))
+    (let ok (call hmac_out_len (const bool false) kh (const u64 0) (str.len secret)
+              ch (const u64 0) (str.len cid) out (const u64 0) (const u64 16)))
+    (bytes.free kh)
+    (bytes.free ch)
+    (if ok
+      (do (return (call b_take_string out)))
+      (do))
+    (bytes.free out)
+    (return ""))
 
   ;; ---- header protection removal / packet open ----
 
