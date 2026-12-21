@@ -544,6 +544,45 @@ int64_t anq_conn_rx_key_update_count(anq_conn c);
  * check (0 disables the limit; default 2^23). */
 int32_t anq_conn_set_key_update_limit(anq_conn c, uint64_t limit);
 
+
+/* ---- CID management, migration, path validation, preferred address ---- */
+
+int32_t anq_conn_set_preferred_address(
+    anq_conn c, const uint8_t *ipv4, uint64_t ipv4_len, uint64_t port4,
+    const uint8_t *ipv6, uint64_t ipv6_len, uint64_t port6,
+    const uint8_t *cid, uint64_t cid_len, const uint8_t *token,
+    uint64_t token_len);
+int32_t anq_conn_set_disable_active_migration(anq_conn c, int disable);
+/* Receive a datagram with an opaque peer address label; address changes
+ * trigger server path validation (PATH_CHALLENGE/RESPONSE). */
+int64_t anq_conn_recv_addr(anq_conn c, const uint8_t *data, uint64_t len,
+                           uint64_t now_ns, const uint8_t *addr,
+                           uint64_t addr_len);
+/* Initiate client migration using an unused peer CID (automatic selection or
+ * explicit sequence number).  addr is the opaque destination address label. */
+int32_t anq_conn_migrate(anq_conn c, const uint8_t *addr, uint64_t addr_len,
+                         uint64_t now_ns);
+int32_t anq_conn_migrate_to_cid(anq_conn c, uint64_t seq,
+                                const uint8_t *addr, uint64_t addr_len,
+                                uint64_t now_ns);
+int32_t anq_conn_path_validated(anq_conn c);
+int32_t anq_conn_is_migrating(anq_conn c);
+int64_t anq_conn_peer_addr(anq_conn c, uint8_t *out, uint64_t cap);
+int64_t anq_conn_peer_cid_seq(anq_conn c);
+int64_t anq_conn_peer_cid_for_seq(anq_conn c, uint64_t seq, uint8_t *out,
+                                  uint64_t cap);
+int64_t anq_conn_local_cid_for_seq(anq_conn c, uint64_t seq, uint8_t *out,
+                                   uint64_t cap);
+int64_t anq_conn_peer_active_cid_count(anq_conn c);
+int32_t anq_conn_peer_has_preferred(anq_conn c);
+int64_t anq_conn_peer_preferred_ipv4(anq_conn c, uint8_t *out, uint64_t cap);
+int64_t anq_conn_peer_preferred_ipv4_port(anq_conn c);
+int64_t anq_conn_peer_preferred_ipv6(anq_conn c, uint8_t *out, uint64_t cap);
+int64_t anq_conn_peer_preferred_ipv6_port(anq_conn c);
+int64_t anq_conn_peer_preferred_cid(anq_conn c, uint8_t *out, uint64_t cap);
+int64_t anq_conn_peer_preferred_reset_token(anq_conn c, uint8_t *out,
+                                            uint64_t cap);
+
 #ifdef __cplusplus
 }
 #endif

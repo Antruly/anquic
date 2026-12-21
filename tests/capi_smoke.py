@@ -175,6 +175,22 @@ p_conn_rx_phase = proto("anq_conn_rx_key_phase", i64, i64)
 p_conn_tx_phase = proto("anq_conn_tx_key_phase", i64, i64)
 p_conn_rx_ku_count = proto("anq_conn_rx_key_update_count", i64, i64)
 p_conn_ku_limit = proto("anq_conn_set_key_update_limit", i32, i64, u64)
+p_conn_set_pref = proto("anq_conn_set_preferred_address", i32, i64, u8p, u64, u64, u8p, u64, u64, u8p, u64, u8p, u64)
+p_conn_set_disable_mig = proto("anq_conn_set_disable_active_migration", i32, i64, i32)
+p_conn_recv_addr = proto("anq_conn_recv_addr", i64, i64, u8p, u64, u64, u8p, u64)
+p_conn_migrate_to_cid = proto("anq_conn_migrate_to_cid", i32, i64, u64, u8p, u64, u64)
+p_conn_path_validated = proto("anq_conn_path_validated", i32, i64)
+p_conn_has_pref = proto("anq_conn_peer_has_preferred", i32, i64)
+p_conn_pref_v4 = proto("anq_conn_peer_preferred_ipv4", i64, i64, c_void_p, u64)
+p_conn_pref_v4p = proto("anq_conn_peer_preferred_ipv4_port", i64, i64)
+p_conn_pref_v6 = proto("anq_conn_peer_preferred_ipv6", i64, i64, c_void_p, u64)
+p_conn_pref_v6p = proto("anq_conn_peer_preferred_ipv6_port", i64, i64)
+p_conn_pref_cid = proto("anq_conn_peer_preferred_cid", i64, i64, c_void_p, u64)
+p_conn_pref_tok = proto("anq_conn_peer_preferred_reset_token", i64, i64, c_void_p, u64)
+p_conn_peer_cid_seq = proto("anq_conn_peer_cid_seq", i64, i64)
+p_conn_peer_cid_for = proto("anq_conn_peer_cid_for_seq", i64, i64, u64, c_void_p, u64)
+p_conn_active_cid_cnt = proto("anq_conn_peer_active_cid_count", i64, i64)
+p_conn_peer_addr = proto("anq_conn_peer_addr", i64, i64, c_void_p, u64)
 
 HEADER_FIELDS = [
     "ok", "err", "is_long", "is_vn", "is_retry", "version", "ptype",
@@ -1233,6 +1249,80 @@ check("capi 0-RTT rejected fallback",
       and p_conn_early_status(hc_s2) == 1)
 p_conn_free(hc_s2)
 p_conn_free(hs_s2)
+
+# ---- 6d. ANQ-2 CID/migration/preferred address via C ABI ----
+def emit_str(fn, c, *extra):
+    n = fn(c, *extra, None, 0)
+    if n <= 0:
+        return n, b""
+    b = (ctypes.c_ubyte * n)()
+    m = fn(c, *extra, b, n)
+    return m, bytes(b[:m])
+
+
+t = 1000
+hc_m = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_m = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+pv4 = bytes([127, 0, 0, 1])
+pv6 = bytes([0] * 15 + [1])
+pcid = b"prefcid1"
+ptok = b"0123456789abcdef"
+check("capi pref set",
+      p_conn_set_pref(hs_m, pv4, 4, 4433, pv6, 16, 443, pcid, len(pcid), ptok, 16) == 0)
+t_m = t
+errs_m = []
+
+def send_all_m(src, dst, saddr, use_addr):
+    while True:
+        n = p_conn_send(src, t_m, sendbuf, 65535)
+        if n <= 0:
+            if n < 0:
+                errs_m.append(n)
+            break
+        dg = bytes(sendbuf[:n])
+        if use_addr:
+            r = p_conn_recv_addr(dst, dg, n, t_m, saddr, len(saddr))
+        else:
+            r = p_conn_recv(dst, dg, n, t_m)
+        if r != 0:
+            errs_m.append(r)
+            break
+
+for _ in range(40):
+    send_all_m(hc_m, hs_m, b"10.0.0.1:1111", True)
+    send_all_m(hs_m, hc_m, b"10.0.0.2:4433", False)
+    t_m += 1_000_000
+    if errs_m or (p_conn_hs_complete(hc_m) == 1 and p_conn_hs_complete(hs_m) == 1):
+        break
+check("capi pref handshake", not errs_m and p_conn_hs_complete(hc_m) == 1 and p_conn_hs_complete(hs_m) == 1)
+check("capi pref parsed",
+      p_conn_has_pref(hc_m) == 1
+      and emit_str(p_conn_pref_v4, hc_m) == (4, pv4)
+      and p_conn_pref_v4p(hc_m) == 4433
+      and emit_str(p_conn_pref_v6, hc_m) == (16, pv6)
+      and p_conn_pref_v6p(hc_m) == 443
+      and emit_str(p_conn_pref_cid, hc_m) == (len(pcid), pcid)
+      and emit_str(p_conn_pref_tok, hc_m) == (16, ptok))
+check("capi cid seq1",
+      p_conn_active_cid_cnt(hc_m) >= 2
+      and emit_str(p_conn_peer_cid_for, hc_m, 1) == (len(pcid), pcid))
+check("capi migrate to cid",
+      p_conn_migrate_to_cid(hc_m, 1, b"10.0.0.9:4433", 13, t_m) == 0
+      and p_conn_peer_cid_seq(hc_m) == 1
+      and p_conn_path_validated(hc_m) == 0)
+for _ in range(20):
+    send_all_m(hc_m, hs_m, b"10.0.0.1:1111", True)
+    send_all_m(hs_m, hc_m, b"10.0.0.9:4433", True)
+    t_m += 1_000_000
+    if p_conn_path_validated(hc_m) == 1 and p_conn_path_validated(hs_m) == 1:
+        break
+check("capi migrate path validated",
+      p_conn_path_validated(hc_m) == 1 and p_conn_path_validated(hs_m) == 1)
+check("capi peer addr target", emit_str(p_conn_peer_addr, hc_m) == (13, b"10.0.0.9:4433"))
+check("capi disable migration flag",
+      p_conn_set_disable_mig(hs_m, 1) == -1)  # server TLS already started
+p_conn_free(hc_m)
+p_conn_free(hs_m)
 
 print(f"capi_smoke: {checks} checks, {len(failures)} failures")
 print(f"capi_smoke: RFC 9001 vectors A.1-A.5 + 3 cipher suites (AES-128-GCM, "

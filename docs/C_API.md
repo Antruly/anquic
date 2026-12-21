@@ -3,7 +3,7 @@
 `make lib` builds a self-contained C ABI shared library and public header for
 C/C++ consumers (for example a libuvcpp/HttpArena QUIC/H3 transport layer):
 
-- `include/anquic.h` — public header (types, error codes, 108 exported `anq_*`
+- `include/anquic.h` — public header (types, error codes, 127 exported `anq_*`
   functions, stable layout of the `uint64_t`-field result structs).
 - `build/libanquic.so` — AnLang protocol sources (`src/*.anl`, including
   `src/capi.anl`) plus `ffi/anquic_bridge.c`, `ffi/anquic_shim.c` and the
@@ -87,6 +87,17 @@ The following additive exports cover the ANQ-1 session/security block:
 `anq_conn_session_ticket` is an anquic bundle (magic `ANQS`, TLS session bytes,
 and remembered peer transport parameters) accepted by
 `anq_conn_set_session_ticket`; raw serialized TLS sessions are also accepted.
+
+## ANQ-2 additions (CID/migration/path validation/preferred address)
+
+Additive exports: `anq_conn_set_preferred_address`,
+`anq_conn_set_disable_active_migration`, `anq_conn_recv_addr`,
+`anq_conn_migrate`, `anq_conn_migrate_to_cid`, `anq_conn_path_validated`,
+`anq_conn_is_migrating`, `anq_conn_peer_addr`, `anq_conn_peer_cid_seq`,
+`anq_conn_peer_cid_for_seq`, `anq_conn_local_cid_for_seq`,
+`anq_conn_peer_active_cid_count`, `anq_conn_peer_has_preferred`,
+`anq_conn_peer_preferred_{ipv4,ipv4_port,ipv6,ipv6_port,cid,reset_token}`.
+Addresses are opaque byte labels supplied by the host.
 
 ## Conventions, errors and ownership
 

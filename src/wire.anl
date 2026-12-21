@@ -14,7 +14,7 @@
           tp_initial_max_streams_bidi tp_initial_max_streams_uni
           tp_ack_delay_exponent tp_max_ack_delay tp_disable_active_migration
           tp_preferred_address tp_active_connection_id_limit tp_initial_scid
-          tp_retry_scid tp_max_datagram_frame_size
+          tp_retry_scid tp_max_datagram_frame_size tp_version_information
           max_udp_payload init_max_data init_max_stream_data_bidi init_max_stream_data_uni
           init_max_streams_bidi init_max_streams_uni default_ack_delay_exp
           default_max_ack_delay_ms max_datagram_size))
@@ -663,7 +663,13 @@
     (field has_reset_token bool) (field reset_token string)
     (field has_initial_scid bool) (field initial_scid string)
     (field has_retry_scid bool) (field retry_scid string)
-    (field has_max_datagram bool) (field max_datagram_frame_size u64))
+    (field has_max_datagram bool) (field max_datagram_frame_size u64)
+    (field has_preferred bool)
+    (field preferred_ipv4 string) (field preferred_ipv4_port u64)
+    (field preferred_ipv6 string) (field preferred_ipv6_port u64)
+    (field preferred_cid string) (field preferred_reset_token string)
+    (field has_version_info bool) (field chosen_version u64)
+    (field available_versions string))
 
   (type struct tp_result
     (field ok bool)
@@ -692,7 +698,13 @@
       (field has_initial_scid (const bool false)) (field initial_scid "")
       (field has_retry_scid (const bool false)) (field retry_scid "")
       (field has_max_datagram (const bool false))
-      (field max_datagram_frame_size (const u64 0)))))
+      (field max_datagram_frame_size (const u64 0))
+      (field has_preferred (const bool false))
+      (field preferred_ipv4 "") (field preferred_ipv4_port (const u64 0))
+      (field preferred_ipv6 "") (field preferred_ipv6_port (const u64 0))
+      (field preferred_cid "") (field preferred_reset_token "")
+      (field has_version_info (const bool false)) (field chosen_version (const u64 0))
+      (field available_versions ""))))
 
   (fn tp_err_result
     (params (code u64))
@@ -835,13 +847,51 @@
       (do))
     (if (eq id (call tp_preferred_address))
       (do
-        (if (lt vlen (const u64 39)) (do (return (const u64 1))) (do))
-        (let cl (cast wrap u64 (call rd_u8 t (add p2 (const u64 22)))))
+        (if (lt vlen (const u64 42)) (do (return (const u64 1))) (do))
+        (let cl (cast wrap u64 (call rd_u8 t (add p2 (const u64 24)))))
         (if (or (lt cl (const u64 1))
                 (or (gt cl (const u64 20))
-                    (ne (add (const u64 39) cl) vlen)))
+                    (ne (add (const u64 41) cl) vlen)))
           (do (return (const u64 1)))
           (do))
+        (let hp (call b_set_u64 st (const u64 256) (const u64 1)))
+        (call tp_copy_bytes st (const u64 264) t p2 (const u64 4))
+        (let p4 (call rd_u16_be t (add p2 (const u64 4))))
+        (let p4w (call b_set_u64 st (const u64 268) p4))
+        (call tp_copy_bytes st (const u64 276) t (add p2 (const u64 6)) (const u64 16))
+        (let p6 (call rd_u16_be t (add p2 (const u64 22))))
+        (let p6w (call b_set_u64 st (const u64 292) p6))
+        (let clw (call b_set_u64 st (const u64 300) cl))
+        (call tp_copy_bytes st (const u64 308) t (add p2 (const u64 25)) cl)
+        (call tp_copy_bytes st (const u64 328) t (add (add p2 (const u64 25)) cl) (const u64 16))
+        (return (const u64 0)))
+      (do))
+    (if (eq id (call tp_version_information))
+      (do
+        (if (lt vlen (const u64 4)) (do (return (const u64 1))) (do))
+        (if (ne (call rem_u64 (sub vlen (const u64 4)) (const u64 4)) (const u64 0))
+          (do (return (const u64 1))) (do))
+        (let p2v p2)
+        (let chosen (call rd_u32_be t p2v))
+        (if (eq chosen (const u64 0)) (do (return (const u64 1))) (do))
+        (let nver (call div_floor_u64 (sub vlen (const u64 4)) (const u64 4)))
+        (if (gt nver (const u64 20)) (do (return (const u64 1))) (do))
+        (let k (const u64 0))
+        (let found (const bool false))
+        (let badv (const bool false))
+        (while (and (not badv) (lt k nver))
+          (do
+            (let vv (call rd_u32_be t (add p2v (add (const u64 4) (mul k (const u64 4))))))
+            (if (eq vv (const u64 0)) (do (set badv (const bool true))) (do))
+            (if (eq vv chosen) (do (set found (const bool true))) (do))
+            (set k (add k (const u64 1)))))
+        (if badv (do (return (const u64 1))) (do))
+        (if (and from_client (not found)) (do (return (const u64 1))) (do))
+        (let hv (call b_set_u64 st (const u64 344) (const u64 1)))
+        (let hc (call b_set_u64 st (const u64 352) chosen))
+        (let alen (sub vlen (const u64 4)))
+        (let hl (call b_set_u64 st (const u64 360) alen))
+        (call tp_copy_bytes st (const u64 368) t (add p2v (const u64 4)) alen)
         (return (const u64 0)))
       (do))
     (return (const u64 0)))
@@ -977,7 +1027,17 @@
         (field has_retry_scid (ne (call b_get_u64 st (const u64 200)) (const u64 0)))
         (field retry_scid (call tp_state_string st (const u64 200) (const u64 208) (const u64 216)))
         (field has_max_datagram (ne (call b_get_u64 st (const u64 240)) (const u64 0)))
-        (field max_datagram_frame_size (call b_get_u64 st (const u64 248)))))))
+        (field max_datagram_frame_size (call b_get_u64 st (const u64 248)))
+        (field has_preferred (ne (call b_get_u64 st (const u64 256)) (const u64 0)))
+        (field preferred_ipv4 (if (ne (call b_get_u64 st (const u64 256)) (const u64 0)) (call b_slice_to_string st (const u64 264) (const u64 4)) ""))
+        (field preferred_ipv4_port (call b_get_u64 st (const u64 268)))
+        (field preferred_ipv6 (if (ne (call b_get_u64 st (const u64 256)) (const u64 0)) (call b_slice_to_string st (const u64 276) (const u64 16)) ""))
+        (field preferred_ipv6_port (call b_get_u64 st (const u64 292)))
+        (field preferred_cid (call tp_state_string st (const u64 256) (const u64 300) (const u64 308)))
+        (field preferred_reset_token (if (ne (call b_get_u64 st (const u64 256)) (const u64 0)) (call b_slice_to_string st (const u64 328) (const u64 16)) ""))
+        (field has_version_info (ne (call b_get_u64 st (const u64 344)) (const u64 0)))
+        (field chosen_version (call b_get_u64 st (const u64 352)))
+        (field available_versions (call tp_state_string st (const u64 344) (const u64 360) (const u64 368)))))))
     (bytes.free st)
     (return r))
 
@@ -997,6 +1057,23 @@
     (call varint_put_buf h id)
     (call varint_put_buf h (str.len data))
     (let ok (bytes.append_str h data))
+    (return (const unit)))
+
+  (fn tp_put_empty
+    (params (h i64) (id u64))
+    (ret unit)
+    (effects alloc)
+    (call varint_put_buf h id)
+    (call varint_put_buf h (const u64 0))
+    (return (const unit)))
+
+  (fn tp_put_preferred
+    (params (h i64) (raw string))
+    (ret unit)
+    (effects alloc)
+    (if (gt (str.len raw) (const u64 0))
+      (do (call tp_put_bytes h (call tp_preferred_address) raw))
+      (do))
     (return (const unit)))
 
   (fn tp_encode_local

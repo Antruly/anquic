@@ -3,6 +3,7 @@
 
   ;; Protocol versions and packet types
   (fn quic_v1 (params) (ret u64) (effects) (return (const u64 1)))
+  (fn quic_v2 (params) (ret u64) (effects) (return (const u64 1796276687)))
   (fn max_varint (params) (ret u64) (effects) (return (const u64 4611686018427387903)))
   (fn pkt_type_initial (params) (ret u64) (effects) (return (const u64 0)))
   (fn pkt_type_0rtt (params) (ret u64) (effects) (return (const u64 1)))
@@ -63,6 +64,7 @@
   (fn err_key_update (params) (ret u64) (effects) (return (const u64 14)))
   (fn err_aead_limit_reached (params) (ret u64) (effects) (return (const u64 15)))
   (fn err_no_viable_path (params) (ret u64) (effects) (return (const u64 16)))
+  (fn err_version_negotiation (params) (ret u64) (effects) (return (const u64 17)))
   (fn err_crypto_base (params) (ret u64) (effects) (return (const u64 256)))
   (fn err_too_many_ack_ranges (params) (ret u64) (effects) (return (const u64 7)))
 
@@ -85,6 +87,7 @@
   (fn tp_initial_scid (params) (ret u64) (effects) (return (const u64 15)))
   (fn tp_retry_scid (params) (ret u64) (effects) (return (const u64 16)))
   (fn tp_max_datagram_frame_size (params) (ret u64) (effects) (return (const u64 32)))
+  (fn tp_version_information (params) (ret u64) (effects) (return (const u64 17)))
 
   ;; TLS 1.3 cipher suite ids as reported by SSL_CIPHER_get_id
   (fn tls_aes128_gcm_sha256 (params) (ret u64) (effects) (return (const u64 50336513)))

@@ -4,7 +4,7 @@
   (import "../src/const.anl"
     (only err_key_update err_aead_limit_reached))
   (import "../src/util.anl"
-    (only buf_out b_take_string b_slice_to_string buf_from_string))
+    (only buf_out b_take_string b_slice_to_string buf_from_string buf_from_hex))
   (import "../src/wire.anl"
     (only pkt_parse_meta pkt_parse_short pkt_hdr reset_token_eq))
   (import "../src/conn.anl"
@@ -16,7 +16,13 @@
           conn_set_session_ticket conn_session_into conn_session conn_early_data_status
           conn_early_data_sent conn_set_server_ticket_key conn_set_retry
           conn_stateless_reset conn_local_reset_token conn_set_stateless_reset_auto
-          conn_rx_key_phase conn_tx_key_phase conn_rx_key_update_count conn_set_key_update_limit))
+          conn_rx_key_phase conn_tx_key_phase conn_rx_key_update_count conn_set_key_update_limit
+          conn_set_preferred_address conn_recv_addr conn_migrate conn_migrate_to_cid
+          conn_path_validated conn_is_migrating conn_peer_addr conn_peer_cid_seq
+          conn_peer_cid_for_seq conn_local_cid_for_seq conn_peer_active_cid_count
+          conn_peer_has_preferred conn_peer_preferred_ipv4 conn_peer_preferred_ipv4_port
+          conn_peer_preferred_ipv6 conn_peer_preferred_ipv6_port conn_peer_preferred_cid
+          conn_peer_preferred_reset_token conn_set_disable_active_migration))
 
   (fn chk
     (params (name string) (ok bool))
@@ -74,6 +80,63 @@
           (do (set g (const bool false))))
         (drop ev)))
     (return (const unit)))
+
+  (fn hexs
+    (params (hx string))
+    (ret string)
+    (effects io alloc)
+    (let bh (call buf_from_hex hx))
+    (return (call b_take_string bh)))
+
+  (fn pump_addr
+    (params (from i64) (to i64) (now u64) (from_addr string))
+    (ret u64)
+    (effects io alloc)
+    (let sent (const u64 0))
+    (let guard (const bool true))
+    (while guard
+      (do
+        (let d (call conn_send from now))
+        (if (gt (str.len d) (const u64 0))
+          (do
+            (set sent (add sent (const u64 1)))
+            (let er (call conn_recv_addr to d (const u64 0) (str.len d) now from_addr)))
+          (do (set guard (const bool false))))))
+    (return sent))
+
+  (fn hs_addr
+    (params (hc i64) (hs i64) (now u64) (caddr string) (saddr string))
+    (ret u64)
+    (effects io alloc)
+    (let t now)
+    (let i (const u64 0))
+    (while (and (lt i (const u64 40))
+                (not (and (call conn_handshake_complete hc)
+                          (call conn_handshake_complete hs))))
+      (do
+        (let a (call pump_addr hc hs t caddr))
+        (let b (call pump_addr hs hc t saddr))
+        (set t (add t (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (let p1 (call pump_addr hc hs t caddr))
+    (let p2 (call pump_addr hs hc t saddr))
+    (return t))
+
+  (fn has_event_kind
+    (params (h i64) (want u64))
+    (ret bool)
+    (effects io alloc)
+    (let found (const bool false))
+    (let g (const bool true))
+    (while g
+      (do
+        (let ev (call conn_event_pop h))
+        (if (get ev has)
+          (do
+            (if (eq (get ev kind) want) (do (set found (const bool true))) (do)))
+          (do (set g (const bool false))))
+        (drop ev)))
+    (return found))
 
   ;; ---- ANQ-1: receive key update ----
   (fn test_key_update
@@ -268,12 +331,156 @@
     (call conn_free hs3)
     (return (const unit)))
 
+  ;; ---- ANQ-2: CID management, migration, path validation ----
+  (fn test_cid_migration
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let ca "10.0.0.1:1111")
+    (let sa "10.0.0.2:4433")
+    (set now (call hs_addr hc hs now ca sa))
+    (call chk "cid handshake" (and (call conn_handshake_complete hc) (call conn_handshake_complete hs)))
+    ;; drive a data exchange so the server emits NEW_CONNECTION_ID frames
+    (let i (const u64 0))
+    (while (lt i (const u64 6))
+      (do
+        (if (eq i (const u64 0))
+          (do (let w0 (call stream_write hc (const u64 0) "cid" (const bool false))) (const unit))
+          (do))
+        (let pa (call pump_addr hc hs now ca))
+        (let pb (call pump_addr hs hc now sa))
+        (set now (add now (const u64 1000000)))
+        (set i (add i (const u64 1)))))
+    (call chk "cid client received extra CIDs"
+      (and (ge (call conn_peer_active_cid_count hc) (const u64 2))
+           (gt (str.len (call conn_peer_cid_for_seq hc (const u64 1))) (const u64 0))))
+    (let cid1 (call conn_peer_cid_for_seq hc (const u64 1)))
+    (call chk "cid active seq starts 0" (eq (call conn_peer_cid_seq hc) (const u64 0)))
+    ;; client migration to a new local address using CID seq 1
+    (let mok (call conn_migrate hc "10.0.0.1:2222" now))
+    (call chk "cid migrate initiated" mok)
+    (call chk "cid active peer changed"
+      (and (eq (call conn_peer_cid_seq hc) (const u64 1))
+           (and (call conn_is_migrating hc)
+                (not (call conn_path_validated hc)))))
+    (let j (const u64 0))
+    (while (and (lt j (const u64 25))
+                (not (and (call conn_path_validated hc) (call conn_path_validated hs))))
+      (do
+        (let pa2 (call pump_addr hc hs now "10.0.0.1:2222"))
+        (let pb2 (call pump_addr hs hc now sa))
+        (set now (add now (const u64 1000000)))
+        (set j (add j (const u64 1)))))
+    (call chk "cid path validated both"
+      (and (call conn_path_validated hc) (call conn_path_validated hs)))
+    (call chk "cid migration complete" (not (call conn_is_migrating hc)))
+    (call chk "cid server saw new addr" (str.eq (call conn_peer_addr hs) "10.0.0.1:2222"))
+    (call chk "cid path validated event"
+      (or (call has_event_kind hc (const u64 13)) (call has_event_kind hs (const u64 13))))
+    ;; data still flows after migration
+    (let wm (call stream_write hc (const u64 4) "migrated" (const bool true)))
+    (let pm (call pump_addr hc hs now "10.0.0.1:2222"))
+    (let rm (call stream_read hs (const u64 4) (const u64 64)))
+    (call chk "cid data after migration" (str.eq rm "migrated"))
+    (call chk "cid cid1 used" (gt (str.len cid1) (const u64 0)))
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
+  (fn test_nat_rebinding
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let sa "10.0.0.2:4433")
+    (set now (call hs_addr hc hs now "10.0.0.1:1111" sa))
+    (call chk "nat handshake" (call conn_handshake_complete hs))
+    ;; same CID/addr? rebind client source port only
+    (let w (call stream_write hc (const u64 0) "nat" (const bool false)))
+    (let p0 (call pump_addr hc hs now "10.0.0.1:3333"))
+    (let p1 (call pump_addr hs hc now sa))
+    (set now (add now (const u64 1000000)))
+    (let k (const u64 0))
+    (while (lt k (const u64 15))
+      (do
+        (let a (call pump_addr hc hs now "10.0.0.1:3333"))
+        (let b (call pump_addr hs hc now sa))
+        (set now (add now (const u64 1000000)))
+        (set k (add k (const u64 1)))))
+    (call chk "nat server updated addr" (str.eq (call conn_peer_addr hs) "10.0.0.1:3333"))
+    (call chk "nat server path validated" (call conn_path_validated hs))
+    (call chk "nat stream intact" (str.eq (call stream_read hs (const u64 0) (const u64 32)) "nat"))
+    (call conn_free hc)
+    (call conn_free hs)
+    (return (const unit)))
+
+  (fn test_preferred_address
+    (params) (ret unit) (effects io alloc abort)
+    (let now (const u64 1000))
+    (let hc (call conn_new (call config_client "h3") now))
+    (let hs (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let v4 (call hexs "7f000001"))
+    (let v6 (call hexs "00000000000000000000000000000001"))
+    (let pcid "prefcid1")
+    (let ptok "0123456789abcdef")
+    (let pok (call conn_set_preferred_address hs v4 (const u64 4433) v6 (const u64 443) pcid ptok))
+    (call chk "pref set" pok)
+    (let dset (call conn_set_disable_active_migration hs (const bool true)))
+    (let ca "10.0.0.1:1111")
+    (let sa "10.0.0.2:4433")
+    (set now (call hs_addr hc hs now ca sa))
+    (call chk "pref handshake" (and (call conn_handshake_complete hc) (call conn_handshake_complete hs)))
+    (call chk "pref parsed"
+      (and (call conn_peer_has_preferred hc)
+           (and (str.eq (call conn_peer_preferred_ipv4 hc) v4)
+                (and (str.eq (call conn_peer_preferred_ipv6 hc) v6)
+                     (and (eq (call conn_peer_preferred_ipv4_port hc) (const u64 4433))
+                          (and (eq (call conn_peer_preferred_ipv6_port hc) (const u64 443))
+                               (and (str.eq (call conn_peer_preferred_cid hc) pcid)
+                                    (str.eq (call conn_peer_preferred_reset_token hc) ptok))))))))
+    (call chk "pref cid seq1 available" (str.eq (call conn_peer_cid_for_seq hc (const u64 1)) pcid))
+    (let pp (call conn_peer_params hc))
+    (call chk "pref disable_active_migration TP" (get pp disable_active_migration))
+    (drop pp)
+    ;; disable_active_migration must reject active migration
+    (call chk "pref migration rejected by disable flag" (not (call conn_migrate hc "10.0.0.1:2222" now)))
+    (call conn_free hc)
+    (call conn_free hs)
+    ;; preferred address migration on a server that permits migration
+    (let hc2 (call conn_new (call config_client "h3") now))
+    (let hs2 (call conn_new (call config_server "tests/certs/server.crt" "tests/certs/server.key") now))
+    (let pok2 (call conn_set_preferred_address hs2 v4 (const u64 4433) v6 (const u64 443) pcid ptok))
+    (set now (call hs_addr hc2 hs2 now ca sa))
+    (call chk "pref2 handshake"
+      (and pok2 (and (call conn_handshake_complete hc2) (call conn_handshake_complete hs2))))
+    (let mok2 (call conn_migrate_to_cid hc2 (const u64 1) "10.0.0.9:4433" now))
+    (call chk "pref2 migrate to seq1" mok2)
+    (let z (const u64 0))
+    (while (and (lt z (const u64 20))
+                (not (and (call conn_path_validated hc2) (call conn_path_validated hs2))))
+      (do
+        (let pa (call pump_addr hc2 hs2 now "10.0.0.1:1111"))
+        (let pb (call pump_addr hs2 hc2 now "10.0.0.9:4433"))
+        (set now (add now (const u64 1000000)))
+        (set z (add z (const u64 1)))))
+    (call chk "pref2 path validated" (and (call conn_path_validated hc2)
+                                          (call conn_path_validated hs2)))
+    (call chk "pref2 client target addr" (str.eq (call conn_peer_addr hc2) "10.0.0.9:4433"))
+    (call chk "pref2 server client addr" (str.eq (call conn_peer_addr hs2) "10.0.0.1:1111"))
+    (call conn_free hc2)
+    (call conn_free hs2)
+    (return (const unit)))
+
   (fn main
     (params) (ret u32) (effects io alloc abort)
     (call test_key_update)
     (call test_retry)
     (call test_stateless_reset_gen)
     (call test_session_0rtt)
+    (call test_cid_migration)
+    (call test_nat_rebinding)
+    (call test_preferred_address)
     (print "ALL FEATURE TESTS PASSED")
     (println "")
     (return (const u32 0))))

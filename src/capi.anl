@@ -34,7 +34,13 @@
           conn_early_data_sent conn_set_server_ticket_key conn_set_retry
           conn_stateless_reset conn_local_reset_token conn_set_stateless_reset_auto
           conn_rx_key_phase conn_tx_key_phase conn_rx_key_update_count
-          conn_set_key_update_limit))
+          conn_set_key_update_limit conn_set_preferred_address conn_recv_addr
+          conn_migrate conn_migrate_to_cid conn_path_validated conn_is_migrating
+          conn_peer_addr conn_peer_cid_seq conn_peer_cid_for_seq conn_local_cid_for_seq
+          conn_peer_active_cid_count conn_peer_has_preferred conn_peer_preferred_ipv4
+          conn_peer_preferred_ipv4_port conn_peer_preferred_ipv6
+          conn_peer_preferred_ipv6_port conn_peer_preferred_cid
+          conn_peer_preferred_reset_token conn_set_disable_active_migration))
   (import "frame.anl"
     (only frame_parse frame_ack_eliciting frame_allowed
           frame_put_padding frame_put_ping frame_put_ack_header frame_put_ack_range
@@ -2360,5 +2366,287 @@
       (do (return (const i32 0)))
       (do))
     (return (const i32 -1)))
+
+
+  ;; ---- ANQ-2: CID/migration/path validation/preferred address ----
+
+  (fn capi_emit_str
+    (params (c i64) (sv string) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (let sl (str.len sv))
+    (if (eq sl (const u64 0)) (do (return (const i64 0))) (do))
+    (if (eq out (const u64 0)) (do (return (cast wrap i64 sl))) (do))
+    (if (lt cap sl) (do (return (const i64 -2))) (do))
+    (let bh (call buf_from_string sv))
+    (let ok (call capi_copy_out bh (const u64 0) sl out))
+    (bytes.free bh)
+    (if ok (do (return (cast wrap i64 sl))) (do))
+    (return (const i64 -1)))
+
+  (fn capi_cstr_arg
+    (params (addr u64) (len u64))
+    (ret string)
+    (effects io alloc)
+    (if (or (eq len (const u64 0)) (eq addr (const u64 0)))
+      (do (return ""))
+      (do))
+    (let h (call capi_in_bytes addr len))
+    (let v (call capi_view h len))
+    (return v))
+
+  (fn anq_conn_set_preferred_address
+    (params (c i64)
+            (ipv4 u64) (ipv4_len u64) (port4 u64)
+            (ipv6 u64) (ipv6_len u64) (port6 u64)
+            (cid u64) (cid_len u64)
+            (token u64) (token_len u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (or (ne ipv4_len (const u64 4))
+            (or (ne ipv6_len (const u64 16))
+                (or (lt cid_len (const u64 1))
+                    (or (gt cid_len (const u64 20))
+                        (or (ne token_len (const u64 16))
+                            (or (eq ipv4 (const u64 0))
+                                (or (eq ipv6 (const u64 0))
+                                    (or (eq cid (const u64 0))
+                                        (eq token (const u64 0))))))))))
+      (do (return (const i32 -1)))
+      (do))
+    (let h4 (call capi_in_bytes ipv4 ipv4_len))
+    (let s4 (call capi_view h4 ipv4_len))
+    (let h6 (call capi_in_bytes ipv6 ipv6_len))
+    (let s6 (call capi_view h6 ipv6_len))
+    (let hc (call capi_in_bytes cid cid_len))
+    (let sc (call capi_view hc cid_len))
+    (let ht (call capi_in_bytes token token_len))
+    (let st (call capi_view ht token_len))
+    (let ok (call conn_set_preferred_address (call capi_conn_inner c) s4 port4 s6 port6 sc st))
+    (bytes.free h4)
+    (bytes.free h6)
+    (bytes.free hc)
+    (bytes.free ht)
+    (if ok (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_disable_active_migration
+    (params (c i64) (disable i32))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_disable_active_migration (call capi_conn_inner c) (ne disable (const i32 0)))
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_recv_addr
+    (params (c i64) (data u64) (len u64) (now u64) (addr u64) (addr_len u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (if (and (gt len (const u64 0)) (eq data (const u64 0)))
+      (do (return (const i64 -1)))
+      (do))
+    (if (and (gt addr_len (const u64 0)) (eq addr (const u64 0)))
+      (do (return (const i64 -1)))
+      (do))
+    (let dh (call capi_in_bytes data len))
+    (let ds (call capi_view dh len))
+    (let ah (call capi_in_bytes addr addr_len))
+    (let as (call capi_view ah addr_len))
+    (let er (call conn_recv_addr (call capi_conn_inner c) ds (const u64 0) len now as))
+    (bytes.free dh)
+    (bytes.free ah)
+    (return (cast wrap i64 er)))
+
+  (fn anq_conn_migrate_to_cid
+    (params (c i64) (seqv u64) (addr u64) (addr_len u64) (now u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (and (gt addr_len (const u64 0)) (eq addr (const u64 0)))
+      (do (return (const i32 -1)))
+      (do))
+    (let ah (call capi_in_bytes addr addr_len))
+    (let as (call capi_view ah addr_len))
+    (let ok (call conn_migrate_to_cid (call capi_conn_inner c) seqv as now))
+    (bytes.free ah)
+    (if ok (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_migrate
+    (params (c i64) (addr u64) (addr_len u64) (now u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (and (gt addr_len (const u64 0)) (eq addr (const u64 0)))
+      (do (return (const i32 -1)))
+      (do))
+    (let ah (call capi_in_bytes addr addr_len))
+    (let as (call capi_view ah addr_len))
+    (let ok (call conn_migrate (call capi_conn_inner c) as now))
+    (bytes.free ah)
+    (if ok (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_path_validated
+    (params (c i64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (return (select (call conn_path_validated (call capi_conn_inner c)) (const i32 1) (const i32 0))))
+
+  (fn anq_conn_is_migrating
+    (params (c i64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (return (select (call conn_is_migrating (call capi_conn_inner c)) (const i32 1) (const i32 0))))
+
+  (fn anq_conn_peer_addr
+    (params (c i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (let sv (call conn_peer_addr (call capi_conn_inner c)))
+    (return (call capi_emit_str c sv out cap)))
+
+  (fn anq_conn_peer_cid_seq
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_peer_cid_seq (call capi_conn_inner c)))))
+
+  (fn anq_conn_peer_cid_for_seq
+    (params (c i64) (seqv u64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (let sv (call conn_peer_cid_for_seq (call capi_conn_inner c) seqv))
+    (return (call capi_emit_str c sv out cap)))
+
+  (fn anq_conn_local_cid_for_seq
+    (params (c i64) (seqv u64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (let sv (call conn_local_cid_for_seq (call capi_conn_inner c) seqv))
+    (return (call capi_emit_str c sv out cap)))
+
+  (fn anq_conn_peer_active_cid_count
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_peer_active_cid_count (call capi_conn_inner c)))))
+
+  (fn anq_conn_peer_has_preferred
+    (params (c i64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (return (select (call conn_peer_has_preferred (call capi_conn_inner c)) (const i32 1) (const i32 0))))
+
+  (fn anq_conn_peer_preferred_ipv4
+    (params (c i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (call capi_emit_str c (call conn_peer_preferred_ipv4 (call capi_conn_inner c)) out cap)))
+
+  (fn anq_conn_peer_preferred_ipv4_port
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_peer_preferred_ipv4_port (call capi_conn_inner c)))))
+
+  (fn anq_conn_peer_preferred_ipv6
+    (params (c i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (call capi_emit_str c (call conn_peer_preferred_ipv6 (call capi_conn_inner c)) out cap)))
+
+  (fn anq_conn_peer_preferred_ipv6_port
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_peer_preferred_ipv6_port (call capi_conn_inner c)))))
+
+  (fn anq_conn_peer_preferred_cid
+    (params (c i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (call capi_emit_str c (call conn_peer_preferred_cid (call capi_conn_inner c)) out cap)))
+
+  (fn anq_conn_peer_preferred_reset_token
+    (params (c i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (call capi_emit_str c (call conn_peer_preferred_reset_token (call capi_conn_inner c)) out cap)))
 
 )

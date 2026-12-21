@@ -120,12 +120,26 @@ claimed as compliant:
   before handshake confirmation with `KEY_UPDATE_ERROR`, and enforces the
   receive AEAD limit (`AEAD_LIMIT_REACHED`).  Multiple consecutive updates are
   covered by `tests/feature_test.anl` and `tests/capi_smoke.py`.
-- **Connection ID rotation/migration** is not implemented: the endpoint sends
-  its single initial CID, counts received `NEW_CONNECTION_ID` frames up to the
-  active CID limit, and does not retain alternate peer CIDs or initiate path
-  migration.
-- **DATAGRAM frames** (RFC 9221), preferred address, and the `version_information`
-  transport parameters are not implemented.
+- **CID rotation / migration / path validation / Preferred Address** (ANQ-2):
+  eight-entry local/peer CID tables track sequence numbers, active/retired
+  state and reset tokens.  Servers issue `NEW_CONNECTION_ID` frames up to the
+  peer's `active_connection_id_limit` with derived reset tokens, retransmit the
+  active set on loss, and accept `RETIRE_CONNECTION_ID` with sequence/DCID
+  validation.  Clients process `NEW_CONNECTION_ID` (duplicate consistency,
+  `retire_prior_to`, limit checks, active CID replacement) and enqueue
+  `RETIRE_CONNECTION_ID`.  `Preferred Address` is parsed (IPv4/IPv6/port/CID/
+  token, CID sequence 1 installed in the peer table) and configurable on
+  servers via `conn_set_preferred_address`; `conn_migrate` /
+  `conn_migrate_to_cid` switch to an unused peer CID and start
+  `PATH_CHALLENGE`/`PATH_RESPONSE` validation with 1200-byte padded probes,
+  timeout (`3 * PTO`) and `PATH_VALIDATED` event; `conn_recv_addr` detects peer
+  address changes (NAT rebinding/migration) and triggers validation; the
+  `disable_active_migration` TP is parsed and enforced against client migration.
+  Multi-path/migrating address spoofing behaviors remain single-active-path
+  sans-IO state machine scope.
+- **DATAGRAM frames** (RFC 9221) and the `version_information` transport
+  parameter wire handling are not yet complete (version_information parsing
+  scaffolding exists; full v2/version negotiation is ANQ-4).
 - **ECN**, pacing, PMTUD probes and full persistent-congestion/NewReno parity
   are not implemented; loss detection uses the RFC 9002 packet-threshold/time
   threshold model with basic slow start/avoidance.
