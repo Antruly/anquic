@@ -105,3 +105,19 @@ Entries are generated from conventional commit subjects.
   reordered tail GHASH / HP-mask work for overlap.  `initial_handshake` and
   `session_throughput` wall ratios reached 1.59×/1.59× (from 1.37×/1.38×)
   with callgrind instruction ratios 1.56×/1.56×; RSS stays below ngtcp2.
+- Fifth-round optimization: generalized the offset-0 open/seal fast entries to
+  all 1-4 byte PN shapes without generic fallback (removing a duplicate HP
+  probe on 2-byte-PN packets), batched the four counter blocks plus EK0 of
+  64-byte GCM payloads into one OpenSSL AES-ECB call issued before the AAD
+  GHASH (hashing ciphertext before plaintext XOR on open), skipped the 1 MiB
+  zero-fill when extending stream reassembly buffers (only the contiguous
+  prefix is readable and chunks overwrite their range first), and replaced
+  per-interval/per-stream-slot FFI u64 reads with inline `bytes` u64 builtins.
+  Added a 64-byte payload 4-byte-PN round-trip assertion to the RFC 9001
+  vector suite.  In the new 3×15 run six of eight workloads reach ≥2.2× wall
+  (`pkt_parse_1rtt` 2.88×, `pkt_build_1rtt` 3.15×, `frame_parse_stream`
+  2.64×, `hkdf_expand_label` 8.15×, `stream_reassembly` 2.61×,
+  `ack_process` 3.72×) with RSS below ngtcp2; `initial_handshake` (1.52×) and
+  `session_throughput` (1.54×) remain below 2× and are documented with
+  callgrind/core-floor evidence (shared OpenSSL 128-bit VAES GCM core, host
+  lacks AVX-512VL so OpenSSL's 256-bit VAES path is unavailable).

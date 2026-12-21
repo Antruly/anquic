@@ -260,35 +260,42 @@ Host: Intel Core Ultra 5 125H, clang 18.1.3, OpenSSL 3.5.9, ngtcp2 1.28.0-DEV.
 <!-- BENCH_TABLE_START -->
 Protocol: `taskset -c 0`, internal warmup, 3 passes × 15 alternating rounds
 (45 samples), median / min over 45 samples, max RSS via `/usr/bin/time`; host
-Intel Core Ultra 5 125H, clang 18.1.3, OpenSSL 3.5.9, ngtcp2 1.28.0-DEV.
-Ratios > 1.0 favour anquic (ns workloads: ngtcp2/anquic; MB/s workloads:
-anquic/ngtcp2).  The C ABI shared library (`make lib`), `make capi-test` tests and
-`make capi-bench` microbenchmarks pass as well; see
-[`docs/C_API.md`](docs/C_API.md).  Step 1 target is ≥1.2×; Step 2 is ≥1.3×.
+Intel Core Ultra 5 125H (no AVX-512 flags), clang 18.1.3, OpenSSL 3.5.9,
+ngtcp2 1.28.0-DEV.  Ratios > 1.0 favour anquic (ns workloads: ngtcp2/anquic;
+MB/s workloads: anquic/ngtcp2).  The C ABI shared library (`make lib`),
+`make capi-test` tests and `make capi-bench` microbenchmarks pass as well; see
+[`docs/C_API.md`](docs/C_API.md).  Step 1 target is ≥1.2×; Step 2 is ≥1.3×;
+the new wall target is ≥2.0×/≥2.2×.
 
-| Workload | Unit | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | Step 1 | Step 2 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| pkt_parse_1rtt | ns/pkt | 214.17 / 191.21 | 109.34 / 98.12 | 210.48 / 184.29 | 114.50 / 102.84 | 1.96x | pass | pass |
-| pkt_build_1rtt | ns/pkt | 172.91 / 150.16 | 76.33 / 68.38 | 166.13 / 150.81 | 79.81 / 70.99 | 2.27x | pass | pass |
-| frame_parse_stream | ns/frame | 20.25 / 16.58 | 7.27 / 6.13 | 21.23 / 19.38 | 7.94 / 7.41 | 2.79x | pass | pass |
-| initial_handshake | ns/op | 911.72 / 811.79 | 575.00 / 512.35 | 925.04 / 823.81 | 582.10 / 531.38 | 1.59x | pass | pass |
-| hkdf_expand_label | ns/op | 1552.37 / 1377.93 | 193.64 / 173.05 | 1594.59 / 1395.39 | 194.15 / 171.62 | 8.02x | pass | pass |
-| stream_reassembly | MB/s | 8764.15 / 5880.10 | 15228.06 / 12865.65 | 8837.31 / 6830.23 | 14843.27 / 11948.32 | 1.74x | pass | pass |
-| ack_process | ns/op | 2050.38 / 1827.68 | 762.33 / 684.30 | 2050.79 / 1832.46 | 752.79 / 685.46 | 2.69x | pass | pass |
-| session_throughput | MB/s | 1250.10 / 984.28 | 1988.35 / 986.81 | 1293.75 / 1058.77 | 1995.53 / 922.86 | 1.59x | pass | pass |
-| Max RSS | KiB | 9904 | 9688 | 9960 | 9640 | — | — | — |
+Fifth-round 3×15 run (UTC 2026-12-21T11:06:34Z–11:06:53Z, shared host load
+average 6.70/6.11/5.76 → 6.83/6.17/5.79):
 
-All eight workloads meet both the Step 1 (≥1.2×) and Step 2 (≥1.3×) targets,
-max RSS is below ngtcp2, and the large-payload wall target (≥1.5×) is met on
-both `initial_handshake` (1.59×) and `session_throughput` (1.59×).  The
-fourth-round shim work improved those two workloads from 1.37×/1.38× to
-1.59×/1.59× by adding compile-time-AAD offset-0 fast entries, precomputing
-the AES-GCM tail keystream/EK0 in one OpenSSL AES-ECB call before the fused
-GCM call, using 16-byte/AVX2 tail stores, and adding a fast `parse_long`
-path.  Callgrind instruction ratios are 1.56× for both large-payload
-workloads.  See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the
-before/after comparison, callgrind instruction evidence and bottleneck
-notes.
+| Workload | Unit | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | Step 1 | Step 2 | wall ≥2× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| pkt_parse_1rtt | ns/pkt | 223.68 / 202.32 | 77.79 / 71.21 | 228.21 / 198.92 | 79.86 / 72.01 | 2.88x | pass | pass | yes |
+| pkt_build_1rtt | ns/pkt | 176.86 / 160.02 | 56.07 / 49.51 | 178.40 / 159.82 | 54.73 / 48.65 | 3.15x | pass | pass | yes |
+| frame_parse_stream | ns/frame | 20.80 / 17.58 | 7.88 / 6.81 | 23.07 / 20.20 | 7.98 / 6.52 | 2.64x | pass | pass | yes |
+| initial_handshake | ns/op | 964.36 / 868.44 | 634.02 / 560.59 | 965.91 / 872.17 | 634.93 / 560.39 | 1.52x | pass | pass | no |
+| hkdf_expand_label | ns/op | 1649.17 / 1482.74 | 202.25 / 183.57 | 1655.20 / 1492.12 | 203.47 / 184.25 | 8.15x | pass | pass | yes |
+| stream_reassembly | MB/s | 8159.16 / 5384.83 | 21305.23 / 14237.66 | 8201.87 / 5709.07 | 21750.89 / 15137.16 | 2.61x | pass | pass | yes |
+| ack_process | ns/op | 2171.27 / 1943.40 | 584.22 / 524.78 | 2150.81 / 1926.36 | 580.67 / 522.59 | 3.72x | pass | pass | yes |
+| session_throughput | MB/s | 1201.43 / 729.12 | 1854.81 / 1009.33 | 1188.92 / 643.28 | 1897.45 / 955.40 | 1.54x | pass | pass | no |
+| Max RSS | KiB | 9960 | 9736 | 9960 | 9688 | — | — | — | — |
+
+All eight workloads meet Step 1 (≥1.2×) and Step 2 (≥1.3×); max RSS is below
+ngtcp2.  Six of eight workloads reach ≥2.2× wall (`pkt_parse_1rtt`,
+`pkt_build_1rtt`, `frame_parse_stream`, `hkdf_expand_label`,
+`stream_reassembly`, `ack_process`).  `initial_handshake` (1.52×) and
+`session_throughput` (1.54×) remain below 2×: both execute the same OpenSSL
+128-bit VAES `aesni_gcm_encrypt/decrypt` core as ngtcp2 (5230/4807 Ir/op of
+6260/6006 Ir/op anquic vs 9743/9352 Ir/op ngtcp2), and this host has no
+AVX-512VL so OpenSSL 3.5's 256-bit VAES/VPCLMUL GCM path is unavailable.
+The fifth-round optimizations fast-path 2-byte PN/64-byte GCM payloads,
+stop zero-filling stream reassembly buffers, and replace per-interval/stream
+FFI reads with inline `bytes` u64 builtins; see
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full table, callgrind
+evidence (including the stream Ir caveat), core-floor diagnostic and unmet
+target analysis.
 <!-- BENCH_TABLE_END -->
 
 `valk` could not be built from the provided reference tree (it contains only
@@ -316,12 +323,14 @@ Pre-1.0 and under active development.  The sans-IO handshake, stream/flow
 control, packet/frame layers, OpenSSL FFI bridge, RFC 9001 vectors and ngtcp2
 differential suites pass on Linux x86_64 with the pinned AnLang toolchain
 snapshot.  Step 1 performance targets (≥1.2× over ngtcp2 on every workload,
-see `docs/BENCHMARKS.md`) and Step 2 (≥1.3×) are met on all eight workloads;
-the fourth-round large-payload targets are also met (`initial_handshake` and
-`session_throughput` 1.59× wall, 1.56× instructions over ngtcp2, RSS below
-ngtcp2).  The C ABI shared library (`make lib`), `make capi-test` tests and
-`make capi-bench` microbenchmarks pass as well; see
-[`docs/C_API.md`](docs/C_API.md).
+see `docs/BENCHMARKS.md`) and Step 2 (≥1.3×) are met on all eight workloads.
+In the fifth-round 3×15 run six of eight workloads reach ≥2.2× wall and RSS is
+below ngtcp2 (9736 vs 9960 KiB); `initial_handshake`/`session_throughput`
+remain 1.52×/1.54× because both tools share the same OpenSSL 128-bit VAES
+AES-GCM core and this host has no AVX-512VL for OpenSSL's 256-bit VAES path
+(hard evidence in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).  The C ABI
+shared library (`make lib`), `make capi-test` tests and `make capi-bench`
+microbenchmarks pass as well; see [`docs/C_API.md`](docs/C_API.md).
 
 ## License
 

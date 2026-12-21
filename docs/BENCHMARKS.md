@@ -9,7 +9,9 @@ the same window and repeated runs were used to confirm the ratios.
 ## Environment and build
 
 - CPU: Intel Core Ultra 5 125H (Linux 6.14, x86_64), pinned to core 0 with
-  `taskset -c 0`.
+  `taskset -c 0`.  Host CPU flags include AVX2, VAES, VPCLMULQDQ and GFNI but
+  not AVX-512F/DQ/BW/VL; OpenSSL 3.5's 256-bit VAES/VPCLMULQDQ AES-GCM
+  implementation requires AVX-512VL capability bits and is not selected here.
 - AnLang toolchain: `anlangc 0.1.0` (workspace snapshot under
   `http3-refs/toolchain`, synced with the AnLangCode primitives-v3 standard
   library providing `bytes.load_u64_le`, `bytes.store_u64_le`,
@@ -39,7 +41,7 @@ the same window and repeated runs were used to confirm the ratios.
   `-DENABLE_LIB_ONLY=ON`.
 - Peak RSS is recorded per process via `/usr/bin/time -f "MAXRSS_KB %M"`
   (process peak includes OpenSSL; tests were executed in a sandbox with
-  `ulimit -v 2097152`).
+  `ulimit -v 2000000`).
 
 Binaries built by `make bench`:
 
@@ -68,104 +70,170 @@ workload bytes and iteration counts are unchanged.
 
 | Workload | Unit | Implementation |
 | --- | --- | --- |
-| `pkt_parse_1rtt` | ns/packet | Short-header parse + header protection removal + AES-128-GCM decrypt of a prepared 64-byte-payload 1-RTT packet (91 bytes on the wire).  anquic uses `pkt_parse_short` + `pkt_open_basic` (header protection, PN recovery and AEAD open are one C shim call, with the short tail handled by the shim's combined CTR/GHASH path); ngtcp2 uses `ngtcp2_pkt_decode_hd_short`, `ngtcp2_crypto_hp_mask` and `ngtcp2_crypto_decrypt` with the same traffic secret. |
-| `pkt_build_1rtt` | ns/packet | Build a 1-RTT packet (8-byte DCID, 2-byte PN, 64-byte payload), AES-128-GCM encrypt, apply header protection.  anquic's `seal_short` fast path (`anquic_seal_short8`) writes the short header, seals directly from the payload buffer and applies header protection in one shim call; ngtcp2 builds the header directly and calls `ngtcp2_crypto_encrypt` + `ngtcp2_crypto_hp_mask`. |
+| `pkt_parse_1rtt` | ns/packet | Short-header parse + header protection removal + AES-128-GCM decrypt of a prepared 64-byte-payload 1-RTT packet (91 bytes on the wire, 2-byte PN).  anquic uses `pkt_parse_short` + `pkt_open_basic`: the offset-0 fast open entry handles every 1-4 byte PN shape without a generic fallback, and a 64-byte payload uses one batched OpenSSL AES-ECB call for the four counter blocks plus EK0 before the AAD GHASH; ngtcp2 uses `ngtcp2_pkt_decode_hd_short`, `ngtcp2_crypto_hp_mask` and `ngtcp2_crypto_decrypt` with the same traffic secret. |
+| `pkt_build_1rtt` | ns/packet | Build a 1-RTT packet (8-byte DCID, 2-byte PN, 64-byte payload), AES-128-GCM encrypt, apply header protection.  anquic's `seal_short` fast path (`anquic_seal_short8_fast`) writes the short header for the PN length in the first byte, issues the batched OpenSSL AES-ECB counter/EK0 call before the AAD GHASH, seals directly from the payload buffer and applies header protection in one shim call; ngtcp2 builds the header directly and calls `ngtcp2_crypto_encrypt` + `ngtcp2_crypto_hp_mask`. |
 | `frame_parse_stream` | ns/frame | Parse a buffer of 14 mixed valid frames (10 STREAM frames with varied flags/offsets/lengths, PING, MAX_DATA, MAX_STREAM_DATA and an ACK frame with two ranges).  anquic uses `frame_parse`; ngtcp2 uses `ngtcp2_frame_decoder_decode`. |
 | `initial_handshake` | ns/operation | Seal an RFC-9001-A.2-shaped 1200-byte client Initial packet (1162-byte payload, 8-byte DCID, empty SCID/token, 4-byte PN) and open it again (parse long header, remove header protection, AES-128-GCM decrypt).  anquic uses the offset-0 8-byte-DCID fast entries (`anquic_seal_long8_init_fast`, `anquic_open_packet_long0`) whose compile-time AAD length folds the GCM/header constants, plus the `parse_long` fast path and a precomputed AES-ECB tail; the 1162-byte payload is 1152 bytes through OpenSSL's fused GCM entry point plus a 10-byte shim tail. |
 | `hkdf_expand_label` | ns/operation | One 32-byte `quic key` HKDF-Expand-Label derivation from a 32-byte secret using SHA-256.  anquic uses `hkdf_expand_label` backed by the shim's OpenSSL SHA-256 HMAC with the cached HMAC key-prefix state; ngtcp2 uses `ngtcp2_crypto_hkdf_expand_label`. |
-| `stream_reassembly` | MB/s (10^6 bytes/s) | Feed a 1 MiB stream as 64 × 16 KiB fragments in reverse order (with FIN) into a fresh reassembly object, verify the 1 MiB contiguous result and free it.  anquic uses `stream_recv_chunk` (interval list + flat reassembly buffer); ngtcp2 uses `ngtcp2_rob_push` / `ngtcp2_rob_first_gap_offset`. |
-| `ack_process` | ns/operation | Decode an ACK frame with 32 ranges and merge the 32 acknowledged packet ranges into an interval tracker.  anquic uses `frame_parse` + `varint_get` + `iv_add` (the same range tracker used by `conn_ack_frame`); ngtcp2 uses `ngtcp2_frame_decoder_decode` + `ngtcp2_gaptr_push`. |
+| `stream_reassembly` | MB/s (10^6 bytes/s) | Feed a 1 MiB stream as 64 × 16 KiB fragments in reverse order (with FIN) into a fresh reassembly object, verify the 1 MiB contiguous result and free it.  anquic uses `stream_recv_chunk` with inline `bytes` offset access, a flat reassembly buffer whose extension is not zero-filled (only bytes inside the contiguous prefix are readable and chunks overwrite their range first), and an interval list; ngtcp2 uses `ngtcp2_rob_push` / `ngtcp2_rob_first_gap_offset`. |
+| `ack_process` | ns/operation | Decode an ACK frame with 32 ranges and merge the 32 acknowledged packet ranges into an interval tracker.  anquic uses `frame_parse` + `varint_get` + `iv_add` (the same range tracker used by `conn_ack_frame`, reading/writing interval endpoints through inline `bytes` u64 builtins rather than FFI calls); ngtcp2 uses `ngtcp2_frame_decoder_decode` + `ngtcp2_gaptr_push`. |
 | `session_throughput` | MB/s (10^6 bytes/s) | After a real OpenSSL 3.5 QUIC TLS handshake between an in-process client and server, repeatedly protect a 1124-byte STREAM frame in a 1-RTT short-header packet and open it again with the negotiated client traffic secret (AES-128-GCM, header protection included).  anquic uses the offset-0 4-byte-PN fast entries (`anquic_seal_short8_fast`, `anquic_open_packet_short0`) and `pkt_open_basic`; the 1124-byte payload is 1056 bytes through the fused entry point plus a 68-byte tail whose keystream/EK0 are precomputed by one batched OpenSSL AES-ECB call before the fused GCM call. |
 
 ## Results (median / min over 45 samples)
 
-Representative 3×15 run after the fourth-round optimizations:
+Representative 3×15 run after the fifth-round optimizations
+(2026-12-21T11:06:34Z–11:06:53Z UTC; host load average 6.70/6.11/5.76 at
+start and 6.83/6.17/5.79 at end, shared host):
 
 | Metric | ngtcp2 `-O3` | ngtcp2 `-O3 -march=native` | anquic native | anquic baseline | anquic-native / ngtcp2-native | anquic-native / ngtcp2-O3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pkt_parse_1rtt` (ns/pkt) | 210.48 / 184.29 | 214.17 / 191.21 | 109.34 / 98.12 | 114.50 / 102.84 | 1.96x | 1.93x |
-| `pkt_build_1rtt` (ns/pkt) | 166.13 / 150.81 | 172.91 / 150.16 | 76.33 / 68.38 | 79.81 / 70.99 | 2.27x | 2.18x |
-| `frame_parse_stream` (ns/frame) | 21.23 / 19.38 | 20.25 / 16.58 | 7.27 / 6.13 | 7.94 / 7.41 | 2.79x | 2.92x |
-| `initial_handshake` (ns/op) | 925.04 / 823.81 | 911.72 / 811.79 | 575.00 / 512.35 | 582.10 / 531.38 | 1.59x | 1.61x |
-| `hkdf_expand_label` (ns/op) | 1594.59 / 1395.39 | 1552.37 / 1377.93 | 193.64 / 173.05 | 194.15 / 171.62 | 8.02x | 8.23x |
-| `stream_reassembly` (MB/s) | 8837.31 / 6830.23 | 8764.15 / 5880.10 | 15228.06 / 12865.65 | 14843.27 / 11948.32 | 1.74x | 1.72x |
-| `ack_process` (ns/op) | 2050.79 / 1832.46 | 2050.38 / 1827.68 | 762.33 / 684.30 | 752.79 / 685.46 | 2.69x | 2.69x |
-| `session_throughput` (MB/s) | 1293.75 / 1058.77 | 1250.10 / 984.28 | 1988.35 / 986.81 | 1995.53 / 922.86 | 1.59x | 1.54x |
-| Max RSS (KiB) | 9960 | 9904 | 9688 | 9640 | — | — |
+| `pkt_parse_1rtt` (ns/pkt) | 228.21 / 198.92 | 223.68 / 202.32 | 77.79 / 71.21 | 79.86 / 72.01 | 2.88x | 2.93x |
+| `pkt_build_1rtt` (ns/pkt) | 178.40 / 159.82 | 176.86 / 160.02 | 56.07 / 49.51 | 54.73 / 48.65 | 3.15x | 3.18x |
+| `frame_parse_stream` (ns/frame) | 23.07 / 20.20 | 20.80 / 17.58 | 7.88 / 6.81 | 7.98 / 6.52 | 2.64x | 2.93x |
+| `initial_handshake` (ns/op) | 965.91 / 872.17 | 964.36 / 868.44 | 634.02 / 560.59 | 634.93 / 560.39 | 1.52x | 1.52x |
+| `hkdf_expand_label` (ns/op) | 1655.20 / 1492.12 | 1649.17 / 1482.74 | 202.25 / 183.57 | 203.47 / 184.25 | 8.15x | 8.18x |
+| `stream_reassembly` (MB/s) | 8201.87 / 5709.07 | 8159.16 / 5384.83 | 21305.23 / 14237.66 | 21750.89 / 15137.16 | 2.61x | 2.60x |
+| `ack_process` (ns/op) | 2150.81 / 1926.36 | 2171.27 / 1943.40 | 584.22 / 524.78 | 580.67 / 522.59 | 3.72x | 3.68x |
+| `session_throughput` (MB/s) | 1188.92 / 643.28 | 1201.43 / 729.12 | 1854.81 / 1009.33 | 1897.45 / 955.40 | 1.54x | 1.56x |
+| Max RSS (KiB) | 9960 | 9960 | 9736 | 9688 | — | — |
 
 Ratios are oriented so that **higher is better**: for ns workloads
 `ngtcp2 / anquic`; for MB/s workloads `anquic / ngtcp2`.  Values below 1.0
 mean anquic is slower.  The host was shared with other workloads during
-measurement (including periodic background benchmark processes on core 0), so
-runs with visible absolute-latency drift were discarded; the table above is a
-representative 3×15 run in a clean window.  Absolute latencies move with host
-load while the alternating protocol preserves the ordering and ratios.
+measurement (load average ~6-7 on 18 logical CPUs, periodic background
+activity on core 0), so absolute latencies and the MB/s minimums move with
+host load; the alternating protocol measures both tools in the same window,
+and the ratio is computed from the same run's medians.
 
-### Before / after (first round → second round → third round → fourth round)
+### Before / after (first round → second round → third round → fourth round → fifth round)
 
 Ratios are anquic-native / ngtcp2-native from the corresponding benchmark
 table; RSS is anquic-native vs ngtcp2-native.
 
-| Workload | First round | Second round | Third round | Fourth round |
-| --- | ---: | ---: | ---: | ---: |
-| `pkt_parse_1rtt` | 0.79x | 1.48x | 2.07x | 1.96x |
-| `pkt_build_1rtt` | 0.62x | 1.49x | 1.78x | 2.27x |
-| `frame_parse_stream` | 0.85x | 2.63x | 2.78x | 2.79x |
-| `initial_handshake` | 0.86x | 1.24x | 1.37x | 1.59x |
-| `hkdf_expand_label` | 1.07x | 8.03x | 7.98x | 8.02x |
-| `stream_reassembly` | 3.31x | 1.78x | 1.72x | 1.74x |
-| `ack_process` | 2.24x | 2.76x | 2.75x | 2.69x |
-| `session_throughput` | 0.79x | 1.22x | 1.38x | 1.59x |
-| Max RSS (KiB) | 10628 vs 9916 | 9612 vs 9952 | 9684 vs 9916 | 9688 vs 9904 |
+| Workload | First round | Second round | Third round | Fourth round | Fifth round |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pkt_parse_1rtt` | 0.79x | 1.48x | 2.07x | 1.96x | 2.88x |
+| `pkt_build_1rtt` | 0.62x | 1.49x | 1.78x | 2.27x | 3.15x |
+| `frame_parse_stream` | 0.85x | 2.63x | 2.78x | 2.79x | 2.64x |
+| `initial_handshake` | 0.86x | 1.24x | 1.37x | 1.59x | 1.52x |
+| `hkdf_expand_label` | 1.07x | 8.03x | 7.98x | 8.02x | 8.15x |
+| `stream_reassembly` | 3.31x | 1.78x | 1.72x | 1.74x | 2.61x |
+| `ack_process` | 2.24x | 2.76x | 2.75x | 2.69x | 3.72x |
+| `session_throughput` | 0.79x | 1.22x | 1.38x | 1.59x | 1.54x |
+| Max RSS (KiB) | 10628 vs 9916 | 9612 vs 9952 | 9684 vs 9916 | 9688 vs 9904 | 9736 vs 9960 |
 
-The `pkt_parse_1rtt` ratio and its instruction count moved slightly because
-`pkt_open_basic` now probes the offset-0 4-byte-PN fast entry before falling
-back to the generic path for the workload's 2-byte PN; it remains well above
-the Stage 2 threshold.  `stream_reassembly` is host-load sensitive (previous
-runs vary between ~1.7× and ~3.3×); it remains above the Stage 2 threshold.
-RSS stays below the ngtcp2 harness because the anquic binaries link only the
-OpenSSL objects they use from the static archives.
+Fifth-round changes: the offset-0 open fast path now handles 1-4 byte PNs
+(removing the wasted HP probe and generic fallback on the 2-byte-PN
+`pkt_parse_1rtt` packet); 64-byte GCM tails use one batched OpenSSL AES-ECB
+call and issue that AES work before the AAD GHASH; `stream_recv_chunk` no
+longer zero-fills the buffer extension and slot fields use inline `bytes` u64
+builtins; `iv_add`/`iv_contig` use the same inline builtins (removing the
+per-interval FFI bridge calls); small non-overlapping buffer appends copy
+inline.  `frame_parse_stream`, `hkdf_expand_label`, `initial_handshake` and
+`session_throughput` do not use the changed 64-byte/interval/stream paths, so
+their ratios move with host load and the OpenSSL core floor (the
+`initial_handshake`/`session_throughput` wall ratios remain ~1.5x).  RSS stays
+below the ngtcp2 harness because the anquic binaries link only the OpenSSL
+objects they use from the static archives.
 
 ### Callgrind instruction evidence
 
 Measured with `valgrind --tool=callgrind` on isolated single-workload binaries,
 subtracting the same binary's setup-only run, and dividing by the steady-state
-iteration count (for `frame_parse_stream`, 14 frames per iteration).  Values
-are retired instructions (`Ir`) per reported unit:
+iteration count (for `frame_parse_stream`, 14 frames per iteration; for
+`stream_reassembly`, one 1 MiB reassembly iteration; for `session_throughput`,
+one packet pair of 1124 payload bytes).  Values are retired instructions
+(`Ir`) per reported unit:
 
 | Workload | anquic | ngtcp2 | ngtcp2 / anquic |
 | --- | ---: | ---: | ---: |
-| `pkt_parse_1rtt` | 971.0 | 2311.0 | 2.38x |
-| `pkt_build_1rtt` | 745.0 | 1956.1 | 2.63x |
+| `pkt_parse_1rtt` | 656.0 | 2311.0 | 3.52x |
+| `pkt_build_1rtt` | 504.0 | 1956.1 | 3.88x |
 | `frame_parse_stream` | 89.2 | 225.7 | 2.53x |
-| `initial_handshake` | 6253.0 | 9742.7 | 1.56x |
+| `initial_handshake` | 6260.0 | 9742.7 | 1.56x |
 | `hkdf_expand_label` | 5071.3 | 19765.5 | 3.90x |
-| `session_throughput` (per packet pair) | 5969.0 | 9339.6 | 1.56x |
+| `stream_reassembly` (per 1 MiB op) | 1,073,657.1 | 1,135,853.4 | 1.06x |
+| `ack_process` | 7278.0 | 19188.3 | 2.64x |
+| `session_throughput` (per packet pair) | 6006.3 | 9352.1 | 1.56x |
 
-The fourth-round shim work lowered the large-payload instruction counts from
-6677.0 → 6253.0 (`initial_handshake`) and 6431.8 → 5969.0
-(`session_throughput`), raising both instruction ratios to 1.56×.  The
-remaining instructions are dominated by OpenSSL's fused AES-NI/GHASH core
-(5232 Ir/op for Initial's 1152-byte direction pair, 4801 Ir/op for Session's
-1056-byte pair), which is shared with ngtcp2.  Both wall-time and
+Fifth-round instruction changes: `pkt_parse_1rtt` 971.0 → 656.0,
+`pkt_build_1rtt` 745.0 → 504.0 and `ack_process` 9873.0 → 7278.0
+(`ack_process` was not previously in this table).  `stream_reassembly` has
+only ~1.06x fewer retired instructions than ngtcp2 because both spend about
+one retired instruction per byte inside libc's AVX2/ERMS copy loops; its 2.61x
+wall advantage comes from avoiding a 1 MiB zero-fill and copying into one
+contiguous reused buffer instead of 64 separately allocated chunks, not from
+an instruction-count reduction.  Do not read the stream row as an Ir win.
+
+For the large-payload workloads the shared OpenSSL calls still dominate:
+`aesni_gcm_encrypt` + `aesni_gcm_decrypt` inclusive cost is 5230.0 Ir/op for
+Initial (1162 bytes × 2 directions) and 4807.1 Ir/op for Session (1124 bytes ×
+2 directions), the same instructions executed by ngtcp2.  Including the
+OpenSSL AAD/tail/HP calls leaves at most 9742.7 / 6260.0 = 1.56x and
+9352.1 / 6006.3 = 1.56x on the measured totals.  Both wall-time and
 instruction-count ratios are reported rather than extrapolated.
 
 ### Target status
 
-Step 1 (≥1.2× on every workload) and Step 2 (≥1.3× on every workload) remain
-met in the representative fourth-round run, with the new large-payload wall
-target of ≥1.5× met on both workloads:
+Step 1 (≥1.2× on every workload) and Step 2 (≥1.3× on every workload) are met
+in the representative fifth-round run.  Against ngtcp2 `-O3 -march=native`
+(median ratios; same run):
 
-- `pkt_parse_1rtt` 1.96×, `pkt_build_1rtt` 2.27×,
-  `frame_parse_stream` 2.79×, `initial_handshake` 1.59×,
-  `hkdf_expand_label` 8.02×, `stream_reassembly` 1.74×,
-  `ack_process` 2.69×, `session_throughput` 1.59×.
-- Against ngtcp2 `-O3`, `initial_handshake` is 1.61× and
-  `session_throughput` 1.54×.
-- Max RSS is 9688 KiB vs 9904 KiB for ngtcp2-native (anquic baseline 9640
+| Workload | Wall ratio | Wall ≥2.0× | Wall ≥2.2× | Ir ratio | Ir ≥2.0× |
+| --- | ---: | --- | --- | ---: | --- |
+| `pkt_parse_1rtt` | 2.88x | yes | yes | 3.52x | yes |
+| `pkt_build_1rtt` | 3.15x | yes | yes | 3.88x | yes |
+| `frame_parse_stream` | 2.64x | yes | yes | 2.53x | yes |
+| `initial_handshake` | 1.52x | no | no | 1.56x | no |
+| `hkdf_expand_label` | 8.15x | yes | yes | 3.90x | yes |
+| `stream_reassembly` | 2.61x | yes | yes | 1.06x | no |
+| `ack_process` | 3.72x | yes | yes | 2.64x | yes |
+| `session_throughput` | 1.54x | no | no | 1.56x | no |
+
+- Wall ≥2.2× is met on six of eight workloads (`pkt_parse_1rtt`,
+  `pkt_build_1rtt`, `frame_parse_stream`, `hkdf_expand_label`,
+  `stream_reassembly`, `ack_process`); wall ≥2.0× is also met on those six.
+- Against ngtcp2 `-O3`, the ratios are 2.93x, 3.18x, 2.93x, 1.52x, 8.18x,
+  2.60x, 3.68x and 1.56x respectively.
+- Max RSS is 9736 KiB vs 9960 KiB for ngtcp2-native (anquic baseline 9688
   KiB).
-- Callgrind instruction ratios for `initial_handshake` and
-  `session_throughput` are 1.56× and 1.56×.
+- Instruction ratios ≥2.0× are met on five of eight workloads; `initial_handshake`
+  and `session_throughput` are 1.56x and `stream_reassembly` is 1.06x (see the
+  caveat above).
+- **Unmet target — `initial_handshake` and `session_throughput` wall <2.0×.**
+  Hard evidence (same-host measurements, 2026-12-21 UTC, shared host load
+  average ~6-8 on 18 logical CPUs):
+
+  1. Both workloads execute two AES-128-GCM operations (seal + open) whose
+     payload goes through OpenSSL's fused `aesni_gcm_encrypt`/`decrypt` for
+     1152 bytes/Initial and 1056 bytes/Session.  Those two calls alone cost
+     5230.0 Ir/op (Initial) and 4807.1 Ir/op (Session), identical to ngtcp2;
+     all OpenSSL operations in the timed loop account for ~5744/~5512 Ir/op;
+     the complete anquic binaries are 6260.0 and 6006.3 Ir/op, while ngtcp2 is
+     9742.7 and 9352.1 Ir/op.  Even if every non-core anquic instruction were
+     zero, the ngtcp2/anquic instruction ceiling would be 1.86x/1.94x; with
+     the mandatory OpenSSL AAD GHASH, tail block, tag and HP-mask work
+     included it is ~1.70x/1.70x.  The measured 1.52x/1.54x wall ratios track
+     this.
+  2. A same-process alternating wall diagnostic (corewall, 7 rounds, median)
+     timed only `prepare_nonce + AAD GHASH + aesni_gcm_encrypt/decrypt` for the
+     same 1152/1056-byte payload pairs and the full anquic shim paths:
+     Initial core 556.6 ns vs shim path 645.2 ns (86.3%), Session core
+     514.6 ns vs shim path 606.4 ns (84.9%).  Combining those core walls with
+     the final-run ngtcp2 tails gives a ceiling of ~1.73x (Initial) and
+     ~1.82x (Session) if all shim/AnLang work beyond the fused OpenSSL core
+     were eliminated, which is not possible while still computing AAD/tag/HP.
+  3. The host CPU has VAES/VPCLMULQDQ but no AVX-512F/DQ/BW/VL.  OpenSSL
+     3.5.9's only 256-bit VAES/VPCLMULQDQ AES-GCM implementation is
+     `ossl_aes_gcm_encrypt/decrypt_avx512` and is selected only when the
+     AVX-512VL capability bits are present; executing its EVEX instructions
+     traps on this CPU (`vpxorq %xmm16` SIGILL).  The selected `aesni_gcm_*`
+     path uses 128-bit VEX VAES/VPCLMUL and is the fastest GCM primitive
+     exported by libcrypto here.  Reaching ≥2x would require either an
+     OpenSSL 256-bit VAES/VPCLMUL GCM entry point usable without AVX-512VL or
+     implementing AES/GHASH in anquic, which the project rules forbid; the
+     shim therefore only schedules OpenSSL primitives and retains the EVP
+     fallback for ChaCha20/non-AES-NI hosts.
 
 ### Valk reference
 
@@ -188,22 +256,27 @@ claimed.
   shim then GHASHes the padded tail block and length block in one OpenSSL
   callback call, uses 16-byte vector stores for GCM blocks/length blocks to
   avoid partial-store forwarding stalls, and XORs the tail with AVX2 in the
-  native build (SSE2 fallback in the baseline build).  The shim only performs
-  GCM bookkeeping around those OpenSSL primitives, plus the header-protection
-  byte XORs and a constant-time tag compare.  For seal, the tail GHASH is
-  issued before the independent header-protection mask AES block so the
-  PCLMUL tail work and AES mask can overlap.  ChaCha20-Poly1305 and
-  non-AES-NI/non-AVX hosts fall back to the EVP paths.
+  native build (SSE2 fallback in the baseline build).  For a 64-byte payload
+  the four counter blocks plus EK0 are batched into one 80-byte OpenSSL
+  AES-ECB call (`anquic_ecb_ks5`); on open the AES call is issued before the
+  AAD GHASH, the ciphertext is hashed before the plaintext XOR, and the tag is
+  compared before returning.  Small non-overlapping `buf_append` copies use
+  an inline vector path.  The shim only performs GCM bookkeeping around those
+  OpenSSL primitives, plus the header-protection byte XORs and a constant-time
+  tag compare.  ChaCha20-Poly1305 and non-AES-NI/non-AVX hosts fall back to
+  the EVP paths.
 - **Header fast paths**: `seal_short`, `seal_long`, `pkt_open_basic` dispatch
-  common offset-0, 4-byte-PN, 8-byte-DCID packets to specialized shim
-  entries (`anquic_seal_short8_fast`, `anquic_seal_long8_init_fast`,
-  `anquic_open_packet_short0`/`long0`) whose compile-time AAD lengths let the
-  GCM mask/padding/header constants fold.  `parse_long` has a fast path for
-  the same Initial header shape using 64-bit unchecked string loads, falling
-  back to the full parser for every other header.  Other CID sizes, tokens,
-  non-4-byte PNs, ChaCha20 and missing fast-path capacity use the generic
-  header builder/open path; `bytes.capacity` avoids a reserve call when the
-  output buffer already has room.
+  common offset-0, 8-byte-DCID packets to specialized shim entries
+  (`anquic_seal_short8_fast`, `anquic_seal_long8_init_fast`,
+  `anquic_open_packet_short0`/`long0`).  The seal and open fast entries derive
+  the PN length from the first byte and handle 1-4 byte PNs without falling
+  back; the 4-byte and 2-byte shapes pass compile-time AAD lengths so the GCM
+  mask/padding/header constants fold.  `parse_long` has a fast path for the
+  same Initial header shape using 64-bit unchecked string loads, falling back
+  to the full parser for every other header.  Other CID sizes, tokens,
+  ChaCha20 and missing fast-path capacity use the generic header
+  builder/open path; `bytes.capacity` avoids a reserve call when the output
+  buffer already has room.
 - **Header-protection and HP mask**: AES-ECB mask generation is one OpenSSL
   AES-NI block call; unprotect/protect XOR the first byte and PN bytes in the
   shim.  Remaining per-packet overhead is mostly OpenSSL GCM setup/tag calls
@@ -218,19 +291,27 @@ claimed.
   caller.  The remaining gap is the `frame_info` record write itself.
 - **Session / Initial throughput**: payload encryption uses the fused OpenSSL
   AES-NI GCM path with a precomputed AES-ECB tail; packet open uses the same
-  path.  Session's 68-byte remainder and Initial's 10-byte remainder are why
-  wall ratios (1.59×/1.59×) and instruction ratios (1.56×/1.56×) trail the
-  ideal fused-core-only bound: the installed fused entry point only handles
-  multiples of 96 bytes and has minimum length thresholds (288 bytes encrypt,
-  96 bytes decrypt), so the tails still require a separate OpenSSL AES-ECB
-  call and GHASH callback.  The C AES-GCM path relies on internal OpenSSL
-  AES-NI symbols from the pinned 3.5.9 static archive; a portable build with
-  a different OpenSSL minor version should use the EVP fallback (selected
-  automatically when AES-NI/AVX is unavailable, but the static archive must
-  still provide those symbols on x86_64).
+  path.  Session's 68-byte remainder and Initial's 10-byte remainder require
+  a separate OpenSSL AES-ECB call and GHASH callback, and the fused path
+  dominates the remaining time (84.9%-86.3% of the full shim wall in the
+  corewall diagnostic).  The host has no AVX-512VL, so OpenSSL cannot select
+  its 256-bit VAES/VPCLMUL GCM implementation; on this CPU both anquic and
+  ngtcp2 therefore execute the same 128-bit VAES `aesni_gcm_*` core, which
+  caps the achievable wall ratio below 2x (see Target status).  The C AES-GCM
+  path relies on internal OpenSSL AES-NI symbols from the pinned 3.5.9 static
+  archive; a portable build with a different OpenSSL minor version should use
+  the EVP fallback (selected automatically when AES-NI/AVX is unavailable, but
+  the static archive must still provide those symbols on x86_64).
 - **`stream_reassembly` and `ack_process`** win because both use a compact
   flat/linear interval representation instead of ngtcp2's generic
   `ngtcp2_ksl`/allocator machinery for these small range counts.
+  `stream_reassembly` additionally avoids zero-filling the 1 MiB buffer
+  extension (only bytes inside the contiguous prefix are ever read and each
+  chunk overwrites its range before entering the prefix) and reads/writes
+  fixed slot fields through inline `bytes` u64 builtins.  `ack_process`
+  reads/writes interval endpoints through the same builtins, removing
+  per-interval FFI bridge calls; its wall gain (3.72x) exceeds its Ir gain
+  (2.64x) because the FFI calls were also latency/serialization costs.
 
 ## Missing primitives / future work
 
@@ -249,4 +330,9 @@ header paths.  Remaining opportunities:
 - a fused arbitrary-length GCM entry point in OpenSSL: the installed
   `aesni_gcm_encrypt/decrypt` path only covers multiples of 96 bytes, leaving
   the 68-byte and 10-byte tails to separate OpenSSL AES-ECB/CTR and GHASH
-  calls.
+  calls;
+- an OpenSSL VAES/VPCLMULQDQ 256-bit GCM path callable on CPUs with AVX2+VAES
+  but without AVX-512VL: the pinned 3.5.9 path is gated on AVX-512VL and this
+  host reports no AVX-512 flags.  That is the remaining blocker to moving
+  `initial_handshake`/`session_throughput` from ~1.5x toward 2x without
+  implementing cipher/GHASH code in the shim (forbidden by project rules).

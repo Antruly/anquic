@@ -239,31 +239,37 @@ ngtcp2 1.28.0-DEV。
 
 <!-- BENCH_TABLE_START -->
 口径：`taskset -c 0`、内部 warmup、3 遍 × 15 轮交替（45 样本），中位 / 最小
-值，`/usr/bin/time` 记录最大 RSS。主机 Intel Core Ultra 5 125H，clang 18.1.3，
-OpenSSL 3.5.9，ngtcp2 1.28.0-DEV。比值 > 1.0 表示 anquic 更快（ns 负载为
-ngtcp2/anquic，MB/s 负载为 anquic/ngtcp2）。第一阶段目标 ≥1.2×，第二阶段
-≥1.3×。
+值，`/usr/bin/time` 记录最大 RSS。主机 Intel Core Ultra 5 125H（无 AVX-512
+标志），clang 18.1.3，OpenSSL 3.5.9，ngtcp2 1.28.0-DEV。比值 > 1.0 表示
+anquic 更快（ns 负载为 ngtcp2/anquic，MB/s 负载为 anquic/ngtcp2）。第一阶段
+目标 ≥1.2×，第二阶段 ≥1.3×；新增 wall 目标 ≥2.0×/≥2.2×。
 
-| 负载 | 单位 | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | 第一阶段 | 第二阶段 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| pkt_parse_1rtt | ns/pkt | 214.17 / 191.21 | 109.34 / 98.12 | 210.48 / 184.29 | 114.50 / 102.84 | 1.96x | 通过 | 通过 |
-| pkt_build_1rtt | ns/pkt | 172.91 / 150.16 | 76.33 / 68.38 | 166.13 / 150.81 | 79.81 / 70.99 | 2.27x | 通过 | 通过 |
-| frame_parse_stream | ns/frame | 20.25 / 16.58 | 7.27 / 6.13 | 21.23 / 19.38 | 7.94 / 7.41 | 2.79x | 通过 | 通过 |
-| initial_handshake | ns/op | 911.72 / 811.79 | 575.00 / 512.35 | 925.04 / 823.81 | 582.10 / 531.38 | 1.59x | 通过 | 通过 |
-| hkdf_expand_label | ns/op | 1552.37 / 1377.93 | 193.64 / 173.05 | 1594.59 / 1395.39 | 194.15 / 171.62 | 8.02x | 通过 | 通过 |
-| stream_reassembly | MB/s | 8764.15 / 5880.10 | 15228.06 / 12865.65 | 8837.31 / 6830.23 | 14843.27 / 11948.32 | 1.74x | 通过 | 通过 |
-| ack_process | ns/op | 2050.38 / 1827.68 | 762.33 / 684.30 | 2050.79 / 1832.46 | 752.79 / 685.46 | 2.69x | 通过 | 通过 |
-| session_throughput | MB/s | 1250.10 / 984.28 | 1988.35 / 986.81 | 1293.75 / 1058.77 | 1995.53 / 922.86 | 1.59x | 通过 | 通过 |
-| 最大 RSS | KiB | 9904 | 9688 | 9960 | 9640 | — | — | — |
+第五轮 3×15 结果（UTC 2026-12-21T11:06:34Z–11:06:53Z，共享主机 load average
+6.70/6.11/5.76 → 6.83/6.17/5.79）：
 
-全部八项负载均达到第一阶段（≥1.2×）与第二阶段（≥1.3×）目标，最大 RSS
-低于 ngtcp2，且两项大负载的 wall 目标（≥1.5×）均达成：
-`initial_handshake` 1.59×、`session_throughput` 1.59×。第四轮 shim 优化
-通过编译期 AAD 常量化的 offset-0 快路径、在 fused GCM 前用一次 OpenSSL
-AES-ECB 预计算尾段 keystream/EK0、16 字节/AVX2 尾段存储以及 `parse_long`
-快路径，把这两项从 1.37×/1.38× 提升到 1.59×/1.59×；callgrind 指令数比均为
-1.56×。前后对比、callgrind 指令数证据与剩余瓶颈见
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+| 负载 | 单位 | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | 第一阶段 | 第二阶段 | wall ≥2× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| pkt_parse_1rtt | ns/pkt | 223.68 / 202.32 | 77.79 / 71.21 | 228.21 / 198.92 | 79.86 / 72.01 | 2.88x | 通过 | 通过 | 是 |
+| pkt_build_1rtt | ns/pkt | 176.86 / 160.02 | 56.07 / 49.51 | 178.40 / 159.82 | 54.73 / 48.65 | 3.15x | 通过 | 通过 | 是 |
+| frame_parse_stream | ns/frame | 20.80 / 17.58 | 7.88 / 6.81 | 23.07 / 20.20 | 7.98 / 6.52 | 2.64x | 通过 | 通过 | 是 |
+| initial_handshake | ns/op | 964.36 / 868.44 | 634.02 / 560.59 | 965.91 / 872.17 | 634.93 / 560.39 | 1.52x | 通过 | 通过 | 否 |
+| hkdf_expand_label | ns/op | 1649.17 / 1482.74 | 202.25 / 183.57 | 1655.20 / 1492.12 | 203.47 / 184.25 | 8.15x | 通过 | 通过 | 是 |
+| stream_reassembly | MB/s | 8159.16 / 5384.83 | 21305.23 / 14237.66 | 8201.87 / 5709.07 | 21750.89 / 15137.16 | 2.61x | 通过 | 通过 | 是 |
+| ack_process | ns/op | 2171.27 / 1943.40 | 584.22 / 524.78 | 2150.81 / 1926.36 | 580.67 / 522.59 | 3.72x | 通过 | 通过 | 是 |
+| session_throughput | MB/s | 1201.43 / 729.12 | 1854.81 / 1009.33 | 1188.92 / 643.28 | 1897.45 / 955.40 | 1.54x | 通过 | 通过 | 否 |
+| 最大 RSS | KiB | 9960 | 9736 | 9960 | 9688 | — | — | — | — |
+
+全部八项均达第一阶段（≥1.2×）与第二阶段（≥1.3×），最大 RSS 低于 ngtcp2。
+六项达到 wall ≥2.2×（`pkt_parse_1rtt`、`pkt_build_1rtt`、
+`frame_parse_stream`、`hkdf_expand_label`、`stream_reassembly`、
+`ack_process`）。`initial_handshake`（1.52×）与 `session_throughput`
+（1.54×）仍低于 2×：两者与 ngtcp2 共用同一 OpenSSL 128-bit VAES
+`aesni_gcm_encrypt/decrypt` 核心（anquic 6260/6006 Ir/op 中 5230/4807
+Ir/op，ngtcp2 9742.7/9352.1 Ir/op），且本机无 AVX-512VL，OpenSSL 3.5 的
+256-bit VAES/VPCLMUL GCM 路径不可用。第五轮优化覆盖 2 字节 PN/64 字节 GCM
+负载快路径、流重组 buffer 免清零、区间/流槽位改用内联 `bytes` u64 原语；
+完整表、callgrind 证据（含 stream Ir 说明）、核心开销下限诊断与未达目标分析
+见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 <!-- BENCH_TABLE_END -->
 
 valk 参考物（`/home/zwy/projects/http3-refs/valk`）仅包含 `lib/src` 与
@@ -290,10 +296,13 @@ valk 参考物（`/home/zwy/projects/http3-refs/valk`）仅包含 `lib/src` 与
 Pre-1.0，持续开发中。在当前 AnLang 工具链快照与 Linux x86_64 上，sans-IO
 握手、流/流控、包/帧层、OpenSSL FFI 桥、RFC 9001 向量与 ngtcp2 差分套件均
 通过；第一阶段性能目标（全部负载 ≥1.2× ngtcp2，见 `docs/BENCHMARKS.md`）与
-第二阶段（≥1.3×）均已在全部八项负载上达成；第四轮大负载目标亦达成
-（`initial_handshake` 与 `session_throughput` wall 1.59×、指令数 1.56×，
-RSS 低于 ngtcp2）。C ABI 共享库（`make lib`）、`make capi-test` 测试与
-`make capi-bench` 微基准同样通过，详见 [`docs/C_API.md`](docs/C_API.md)。
+第二阶段（≥1.3×）均已在全部八项负载上达成。第五轮 3×15 结果中八项有六项
+达到 wall ≥2.2×，RSS 低于 ngtcp2（9736 vs 9960 KiB）；`initial_handshake`/
+`session_throughput` 仍为 1.52×/1.54×，原因是两者与 ngtcp2 共用同一
+OpenSSL 128-bit VAES AES-GCM 核心且本机无 AVX-512VL（OpenSSL 256-bit VAES
+路径不可用），详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) 的硬证据。
+C ABI 共享库（`make lib`）、`make capi-test` 测试与 `make capi-bench` 微基准
+同样通过，详见 [`docs/C_API.md`](docs/C_API.md)。
 
 ## 许可证
 
