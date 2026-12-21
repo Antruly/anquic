@@ -31,7 +31,7 @@ ANL_OSSL_LIBS := $(OSSL_STATIC_LIBDIR)/libssl.a $(OSSL_STATIC_LIBDIR)/libcrypto.
 NGTCP2_INC := -I$(NGTCP2_DIR)/lib -I$(NGTCP2_DIR)/lib/includes -I$(NGTCP2_DIR)/crypto -I$(NGTCP2_DIR)/crypto/includes -I$(NGTCP2_BUILD) -I$(NGTCP2_BUILD)/lib/includes
 NGTCP2_LIBS := $(NGTCP2_BUILD)/lib/libngtcp2.a $(NGTCP2_BUILD)/crypto/ossl/libngtcp2_crypto_ossl.a
 
-.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench lib clean
+.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench lib capi-test clean
 
 all: build
 
@@ -134,6 +134,13 @@ $(BUILD)/anquic_capi.ll: $(CAPI_SRC) $(SRCS) $(FFI_DEPS) | prepare
 
 $(CAPI_LIB): $(BUILD)/anquic_capi.ll $(BRIDGE) $(SHIM) $(FFI_DEPS) $(CAPI_MAP) | prepare
 	$(CLANG) $(NATIVE_FLAGS) -fPIC -shared $< $(BRIDGE) $(SHIM) $(OSSL_INC) $(ANL_OSSL_LIBS) -Wl,--version-script=$(CAPI_MAP) -o $@
+
+$(BUILD)/capi_smoke_c: tests/capi_smoke.c $(CAPI_LIB) include/anquic.h | prepare
+	$(CLANG) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_smoke.c -L$(BUILD) -lanquic -Wl,-rpath,'$$ORIGIN' -o $@
+
+capi-test: lib $(BUILD)/oracle_tool $(BUILD)/capi_smoke_c
+	python3 tests/capi_smoke.py
+	./$(BUILD)/capi_smoke_c
 
 clean:
 	rm -rf $(BUILD)
