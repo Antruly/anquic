@@ -7,18 +7,23 @@
  * AnLang `bytes` handles so the hot packet path avoids repeated handle
  * marshalling.  All cryptography remains in OpenSSL libcrypto: the fast path
  * calls OpenSSL's fused AES-NI GCM entry points (`aesni_gcm_encrypt/decrypt`),
- * AES-NI CTR/block routines, and the GCM context's OpenSSL GHASH callback;
- * the shim performs only GCM bookkeeping (counter advance, zero padding,
- * length block, tag XOR/compare) around those OpenSSL primitives, with a
- * runtime AES-NI+AVX CPU check and EVP fallback.  No cipher, GHASH, hash or
- * MAC algorithm is implemented in this file.
+ * AES-NI CTR/ECB/block routines (including one batched AES-ECB call that
+ * produces the GCM tail keystream and deferred EK0 block), and the GCM
+ * context's OpenSSL GHASH/gmult callbacks; the shim performs only GCM
+ * bookkeeping (counter advance, zero padding, length block, constant-time
+ * tag XOR/compare) around those OpenSSL primitives, with a runtime
+ * AES-NI+AVX CPU check and EVP fallback.  No cipher, GHASH, hash or MAC
+ * algorithm is implemented in this file.
  *
- * Packet framing, the key schedule and connection state live in src/.  The
- * combined `open_packet` entry batches header-protection removal, packet
- * number reconstruction and AEAD open into one FFI call to avoid a second
- * boundary crossing; its packet-number recovery is bit-for-bit the same
- * RFC 9000 Appendix A.3 calculation as `decode_pn` in src/wire.anl and is
- * covered by the RFC vectors and differential suites.
+ * Packet framing, the key schedule and connection state live in src/.
+ * Dedicated offset-0 fast entries (`seal_short8_fast`, `seal_long8_init_fast`,
+ * `open_packet_long0`/`short0`) specialize the common 8-byte-DCID,
+ * 4-byte-PN packets so the AES-GCM AAD/header constants fold at compile
+ * time.  The combined `open_packet` entry batches header-protection removal,
+ * packet number reconstruction and AEAD open into one FFI call to avoid a
+ * second boundary crossing; its packet-number recovery is bit-for-bit the
+ * same RFC 9000 Appendix A.3 calculation as `decode_pn` in src/wire.anl and
+ * is covered by the RFC vectors and differential suites.
  */
 
 #include <stddef.h>
@@ -28,6 +33,9 @@
 #include <limits.h>
 #if defined(__x86_64__)
 #include <emmintrin.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #endif
 
 #if defined(__clang__)
@@ -65,6 +73,8 @@ extern size_t aesni_gcm_encrypt(const unsigned char *in, unsigned char *out,
 extern size_t aesni_gcm_decrypt(const unsigned char *in, unsigned char *out,
                                 size_t len, const void *key, void *gcm,
                                 void *xi);
+extern void aesni_ecb_encrypt(const unsigned char *in, unsigned char *out,
+                              size_t length, const AES_KEY *key, int enc);
 #endif
 
 /* Layout of AnLang's `bytes` handle header (matches anquic_bridge.c). */
@@ -120,15 +130,16 @@ typedef struct AnqFastCtx {
  * Mirror of OpenSSL 3.5's internal `struct gcm128_context` layout (see
  * include/crypto/modes.h in the pinned OpenSSL source).  The fused AES-NI
  * GCM entry points already require this layout for Htable/Xi, and the tail
- * path needs the counter (Yi), mask (EK0), accumulator (Xi) and GHASH
- * callback pointer to finish messages whose length is not a multiple of the
- * 96 bytes handled by aesni_gcm_encrypt/decrypt.  All block encryption and
- * GHASH arithmetic is still performed by OpenSSL libcrypto; the shim only
- * performs GCM bookkeeping (counter advance, zero padding, length block) and
- * calls OpenSSL's AES-NI and GHASH routines.
+ * path needs the counter (Yi), J0 scratch (EKi), mask (EK0), accumulator
+ * (Xi) and GHASH/gmult callback pointers to finish messages whose length is
+ * not a multiple of the 96 bytes handled by aesni_gcm_encrypt/decrypt.  All
+ * block encryption and GHASH arithmetic is still performed by OpenSSL
+ * libcrypto; the shim only performs GCM bookkeeping (counter advance, zero
+ * padding, length block) and calls OpenSSL's AES-NI and GHASH routines.
  */
 typedef void (*AnqGhashFn)(uint64_t Xi[2], const void *Htable,
                            const unsigned char *in, size_t len);
+typedef void (*AnqGmultFn)(uint64_t Xi[2], const void *Htable);
 
 typedef struct AnqGcmCtx {
   uint64_t Yi[2];
@@ -140,7 +151,7 @@ typedef struct AnqGcmCtx {
   uint8_t Htable[256];
   void *ginit;
   AnqGhashFn ghash;
-  void *gmult;
+  AnqGmultFn gmult;
   unsigned int mres;
   unsigned int ares;
   void *block;
@@ -369,10 +380,16 @@ int32_t anquic_fast_free(int64_t cipher_h) {
 
 #if defined(__x86_64__)
 
+static const uint64_t anquic_byte_masks[9] = {
+  0x0000000000000000ULL, 0x00000000000000ffULL,
+  0x000000000000ffffULL, 0x0000000000ffffffULL,
+  0x00000000ffffffffULL, 0x000000ffffffffffULL,
+  0x0000ffffffffffffULL, 0x00ffffffffffffffULL,
+  0xffffffffffffffffULL,
+};
 static inline __attribute__((always_inline)) uint64_t
 anquic_mask_avail(unsigned n) {
-  if (n >= 8) return ~(uint64_t)0;
-  return ((uint64_t)1 << (n * 8)) - 1;
+  return anquic_byte_masks[n];
 }
 
 /* GHASH the AAD through OpenSSL's GHASH callback, zero-padding the final
@@ -394,25 +411,39 @@ anquic_gcm_aad_fast(AnqGcmCtx *g, const uint8_t *aad, size_t len) {
       w[0] = a0;
       w[1] = a1 & anquic_mask_avail((unsigned)(len - 8));
     }
-    gh(g->Xi, g->Htable, (const unsigned char *)w, 16);
+    /* Single zero-padded block with Xi starting at zero: assign the block
+     * to Xi and use OpenSSL's single-block GHASH multiply (gmult). */
+    __m128i xv = _mm_set_epi64x((long long)w[1], (long long)w[0]);
+    _mm_storeu_si128((__m128i *)g->Xi, xv);
+    g->gmult(g->Xi, g->Htable);
+  } else if (len <= 24) {
+    uint64_t a2;
+    memcpy(&a2, aad + 16, 8);
+    a2 &= anquic_mask_avail((unsigned)(len - 16));
+    uint64_t w[4];
+    _mm_storeu_si128((__m128i *)w,
+                     _mm_loadu_si128((const __m128i *)aad));
+    _mm_storeu_si128((__m128i *)(w + 2),
+                     _mm_set_epi64x(0, (long long)a2));
+    g->Xi[0] = 0;
+    g->Xi[1] = 0;
+    gh(g->Xi, g->Htable, (const unsigned char *)w, 32);
   } else if (len <= 32) {
-    uint64_t a0, a1, a2, a3;
-    memcpy(&a0, aad, 8);
-    memcpy(&a1, aad + 8, 8);
+    uint64_t a2, a3;
     memcpy(&a2, aad + 16, 8);
     memcpy(&a3, aad + 24, 8);
+    a3 &= anquic_mask_avail((unsigned)(len - 24));
     uint64_t w[4];
-    w[0] = a0;
-    w[1] = a1;
-    if (len <= 24) {
-      w[2] = a2 & anquic_mask_avail((unsigned)(len - 16));
-      w[3] = 0;
-    } else {
-      w[2] = a2;
-      w[3] = a3 & anquic_mask_avail((unsigned)(len - 24));
-    }
+    _mm_storeu_si128((__m128i *)w,
+                     _mm_loadu_si128((const __m128i *)aad));
+    _mm_storeu_si128((__m128i *)(w + 2),
+                     _mm_set_epi64x((long long)a3, (long long)a2));
+    g->Xi[0] = 0;
+    g->Xi[1] = 0;
     gh(g->Xi, g->Htable, (const unsigned char *)w, 32);
   } else {
+    g->Xi[0] = 0;
+    g->Xi[1] = 0;
     size_t full = len & ~(size_t)15;
     gh(g->Xi, g->Htable, aad, full);
     size_t rem = len - full;
@@ -443,23 +474,39 @@ anquic_gcm_ctr_add(uint8_t *yi, uint32_t n) {
  * aad, aad_len) for the QUIC 12-byte nonce, without the generic wrapper
  * layers: J0 is nonce||1, EK0 = AES(J0), the next CTR block is nonce||2. */
 static inline __attribute__((always_inline)) void
+anquic_gcm_prepare_nonce(AnqFastCtx *fc, AnqGcmCtx *g, uint64_t pn) {
+  uint64_t iv_a, iv_b;
+  memcpy(&iv_a, fc->iv, 8);
+  memcpy(&iv_b, fc->iv + 4, 8);
+  uint64_t tail = iv_b ^ __builtin_bswap64(pn);
+  uint64_t y0 = (uint64_t)(uint32_t)iv_a | (tail << 32);
+  uint64_t y1 = (tail >> 32);
+  uint64_t y1_j0 = y1 | (1ULL << 56);
+  uint64_t y1_ctr = y1 | (2ULL << 56);
+  /* Store the 16-byte J0 block in EKi (adjacent to Yi) and the counter
+   * block in Yi as full 16-byte stores so the following OpenSSL calls
+   * forward them without partial-store penalties. */
+  _mm_storeu_si128((__m128i *)g->EKi,
+                   _mm_set_epi64x((long long)y1_j0, (long long)y0));
+  _mm_storeu_si128((__m128i *)g->Yi,
+                   _mm_set_epi64x((long long)y1_ctr, (long long)y0));
+}
+
+static inline __attribute__((always_inline)) void
+anquic_gcm_prepare_aad(AnqGcmCtx *g, const uint8_t *aad, size_t aad_len) {
+  if (aad_len) {
+    anquic_gcm_aad_fast(g, aad, aad_len);
+  } else {
+    g->Xi[0] = 0;
+    g->Xi[1] = 0;
+  }
+}
+
+static inline __attribute__((always_inline)) void
 anquic_gcm_prepare(AnqFastCtx *fc, AnqGcmCtx *g, uint64_t pn,
                    const uint8_t *aad, size_t aad_len) {
-  uint8_t *yi = (uint8_t *)g->Yi;
-  uint32_t iv0;
-  uint64_t tail;
-  memcpy(&iv0, fc->iv, 4);
-  memcpy(&tail, fc->iv + 4, 8);
-  tail ^= __builtin_bswap64(pn);
-  uint32_t one = 0x01000000u;
-  memcpy(yi, &iv0, 4);
-  memcpy(yi + 4, &tail, 8);
-  memcpy(yi + 12, &one, 4);
-  aesni_encrypt(yi, (uint8_t *)g->EK0, &fc->aes);
-  yi[15] = 2;
-  g->Xi[0] = 0;
-  g->Xi[1] = 0;
-  if (aad_len) anquic_gcm_aad_fast(g, aad, aad_len);
+  anquic_gcm_prepare_nonce(fc, g, pn);
+  anquic_gcm_prepare_aad(g, aad, aad_len);
 }
 
 /* Partial (1..7 byte) little-endian load/store without reading or writing
@@ -579,63 +626,58 @@ anquic_copy_blocks(uint8_t *dst, const uint8_t *src, size_t full) {
 static inline __attribute__((always_inline)) void
 anquic_gcm_tail_block_ks(const uint8_t *src, uint8_t *dst, size_t rem, int enc,
                          uint8_t *out, const uint8_t *ks) {
-  const uint8_t *kp = ks;
   if (rem == 4) {
     uint32_t v, k;
     memcpy(&v, src, 4);
     memcpy(&k, ks, 4);
     uint32_t o = v ^ k;
-    if (enc) {
-      memcpy(dst, &o, 4);
-      memcpy(out, &o, 4);
-    } else {
-      memcpy(out, &v, 4);
-      memcpy(dst, &o, 4);
-    }
+    memcpy(dst, &o, 4);
+    __m128i ov = _mm_cvtsi32_si128((int)(enc ? o : v));
+    _mm_storeu_si128((__m128i *)out, ov);
     return;
   }
   if (rem >= 8) {
-    uint64_t v, k;
-    memcpy(&v, src, 8);
-    memcpy(&k, ks, 8);
-    uint64_t o = v ^ k;
-    if (enc) {
-      memcpy(dst, &o, 8);
-      memcpy(out, &o, 8);
-    } else {
-      memcpy(out, &v, 8);
-      memcpy(dst, &o, 8);
-    }
-    src += 8;
-    dst += 8;
-    out += 8;
-    kp += 8;
-    rem -= 8;
+    /* 8..15 bytes: load the first and last 8 bytes (overlapping) before
+     * storing so src/dst/out may alias; write the full zero-padded block to
+     * out with one 16-byte store. */
+    uint64_t v0, v1, k0, k1;
+    memcpy(&v0, src, 8);
+    memcpy(&k0, ks, 8);
+    size_t r = rem - 8;
+    size_t off = r;
+    memcpy(&v1, src + off, 8);
+    memcpy(&k1, ks + off, 8);
+    uint64_t o0 = v0 ^ k0;
+    uint64_t o1 = v1 ^ k1;
+    memcpy(dst, &o0, 8);
+    memcpy(dst + off, &o1, 8);
+    uint64_t lo = enc ? o0 : v0;
+    uint64_t hi = 0;
+    if (r)
+      hi = (enc ? o1 : v1) >> ((8 - r) * 8);
+    _mm_storeu_si128((__m128i *)out,
+                     _mm_set_epi64x((long long)hi, (long long)lo));
+    return;
   }
   if (rem == 2) {
     uint16_t v, k;
     memcpy(&v, src, 2);
-    memcpy(&k, kp, 2);
+    memcpy(&k, ks, 2);
     uint16_t o = v ^ k;
-    if (enc) {
-      memcpy(dst, &o, 2);
-      memcpy(out, &o, 2);
-    } else {
-      memcpy(out, &v, 2);
-      memcpy(dst, &o, 2);
-    }
+    memcpy(dst, &o, 2);
+    __m128i ov = _mm_cvtsi32_si128((int)(enc ? o : v));
+    _mm_storeu_si128((__m128i *)out, ov);
   } else if (rem) {
     uint64_t k;
-    memcpy(&k, kp, 8);
+    memcpy(&k, ks, 8);
     uint64_t c = anquic_load_le_partial(src, rem);
     uint64_t o = c ^ k;
-    if (enc) {
-      anquic_store_le_partial(dst, o, rem);
-      anquic_store_le_partial(out, o, rem);
-    } else {
-      anquic_store_le_partial(dst, o, rem);
-      anquic_store_le_partial(out, c, rem);
-    }
+    anquic_store_le_partial(dst, o, rem);
+    uint64_t masked = enc ? (o & anquic_mask_avail((unsigned)rem)) : c;
+    __m128i ov = _mm_cvtsi64_si128((long long)masked);
+    _mm_storeu_si128((__m128i *)out, ov);
+  } else {
+    _mm_storeu_si128((__m128i *)out, _mm_setzero_si128());
   }
 }
 
@@ -648,89 +690,154 @@ anquic_gcm_tail_block(AnqFastCtx *fc, AnqGcmCtx *g, const uint8_t *src,
   uint8_t *yi = (uint8_t *)g->Yi;
   aesni_encrypt(yi, ks, &fc->aes);
   anquic_gcm_ctr_add(yi, 1);
-  memset(out, 0, 16);
   anquic_gcm_tail_block_ks(src, dst, rem, enc, out, ks);
 }
 
-/* Process the bytes not covered by the fused 96-byte-granular AES-NI GCM
- * path, then GHASH the ciphertext tail, the padded final block and the
- * length block in one OpenSSL GHASH call when the tail fits (all tails that
- * follow a fused call are < 96 bytes), and emit the tag.  All AES blocks and
- * GHASH multiplications are OpenSSL routines.  For the short tail, the
- * partial-block AES keystream is issued ahead of the CTR/GHASH calls, and on
- * the decrypt path the ciphertext is copied out first so GHASH and CTR
- * decryption can execute independently. */
+/* Encrypt the deferred J0 block (nonce||1) with OpenSSL AES when the fast
+ * tail paths do not batch it with tail keystream blocks. */
 static inline __attribute__((always_inline)) void
-anquic_gcm_tail_finish(AnqFastCtx *fc, AnqGcmCtx *g, const uint8_t *src,
-                       uint8_t *dst, size_t tail_len, int enc,
-                       uint64_t aad_len, uint64_t total_len,
-                       uint8_t tag[16], int wide_ok) {
+anquic_gcm_ek0_encrypt(AnqFastCtx *fc, AnqGcmCtx *g) {
+  aesni_encrypt((const uint8_t *)g->EKi, (uint8_t *)g->EK0, &fc->aes);
+}
+
+/* Batch the five counter blocks of a 64..79-byte tail plus the deferred J0
+ * block (EK0) into one OpenSSL AES-ECB call.  `ks[0..79]` receives the tail
+ * keystream blocks (four full blocks and the partial block) and `ks[80..95]`
+ * receives EK0. */
+static inline __attribute__((always_inline)) void
+anquic_ecb_ks6(AnqFastCtx *fc, const uint8_t yi[16], const uint8_t j0[16],
+               uint8_t ks[96]) {
+  __m128i base = _mm_loadu_si128((const __m128i *)yi);
+  _mm_storeu_si128((__m128i *)ks, base);
+  if (__builtin_expect(yi[15] <= 251, 1)) {
+    /* The 32-bit big-endian counter's low byte cannot carry into the next
+     * byte for increments +1..+4: increment it in place with byte-wise SSE2
+     * adds on full 16-byte blocks. */
+    __m128i one = _mm_slli_si128(_mm_cvtsi32_si128(1), 15);
+    __m128i v = base;
+    v = _mm_add_epi8(v, one);
+    _mm_storeu_si128((__m128i *)(ks + 16), v);
+    v = _mm_add_epi8(v, one);
+    _mm_storeu_si128((__m128i *)(ks + 32), v);
+    v = _mm_add_epi8(v, one);
+    _mm_storeu_si128((__m128i *)(ks + 48), v);
+    v = _mm_add_epi8(v, one);
+    _mm_storeu_si128((__m128i *)(ks + 64), v);
+  } else {
+    __m128i head = _mm_and_si128(base, _mm_set_epi32(0, -1, -1, -1));
+    uint32_t cbe;
+    memcpy(&cbe, yi + 12, 4);
+    uint32_t c = __builtin_bswap32(cbe);
+#define ANQ_FILL_KS(I) do { \
+      uint32_t v = __builtin_bswap32(c + (uint32_t)(I)); \
+      __m128i cv = _mm_slli_si128(_mm_cvtsi32_si128((int)v), 12); \
+      _mm_storeu_si128((__m128i *)(ks + (I) * 16), _mm_or_si128(head, cv)); \
+    } while (0)
+    ANQ_FILL_KS(1); ANQ_FILL_KS(2); ANQ_FILL_KS(3); ANQ_FILL_KS(4);
+#undef ANQ_FILL_KS
+  }
+  _mm_storeu_si128((__m128i *)(ks + 80),
+                   _mm_loadu_si128((const __m128i *)j0));
+  aesni_ecb_encrypt(ks, ks, 96, &fc->aes, 1);
+}
+
+static inline __attribute__((always_inline)) void
+anquic_gcm_emit_tag(AnqGcmCtx *g, const uint8_t ek0[16], uint8_t tag[16]) {
+  uint64_t e0, e1;
+  memcpy(&e0, ek0, 8);
+  memcpy(&e1, ek0 + 8, 8);
+  uint64_t t0 = g->Xi[0] ^ e0;
+  uint64_t t1 = g->Xi[1] ^ e1;
+  memcpy(tag, &t0, 8);
+  memcpy(tag + 8, &t1, 8);
+}
+
+/* Precompute tail keystream blocks before the fused AES-GCM call, using
+ * the deterministic counter value (J0 counter 1 + 2 + fused blocks).  This
+ * issues the AES-ECB tail work while the AAD GHASH latency resolves and
+ * before the long fused call. */
+static inline __attribute__((always_inline)) int
+anquic_gcm_precompute_tail(AnqFastCtx *fc, AnqGcmCtx *g, uint64_t plain_len,
+                           uint8_t ks[96]) {
+  uint64_t done_len = plain_len - plain_len % 96;
+  size_t tail_len = (size_t)(plain_len - done_len);
+  if (!((tail_len > 0 && tail_len < 16) ||
+        (tail_len > 64 && tail_len < 80)))
+    return 0;
+  uint64_t counter = 2 + (done_len >> 4);
+  if (counter > 0xffffffffULL) return 0;
+  __m128i j0v = _mm_loadu_si128((const __m128i *)g->EKi);
+  __m128i head = _mm_and_si128(j0v, _mm_set_epi32(0, -1, -1, -1));
+  uint32_t be = __builtin_bswap32((uint32_t)counter);
+  __m128i ctrv =
+      _mm_or_si128(head, _mm_slli_si128(_mm_cvtsi32_si128((int)be), 12));
+  if (tail_len < 16) {
+    _mm_storeu_si128((__m128i *)ks, ctrv);
+    _mm_storeu_si128((__m128i *)(ks + 16), j0v);
+    aesni_ecb_encrypt(ks, ks, 32, &fc->aes, 1);
+    return 1;
+  }
+  uint8_t ctr[16];
+  _mm_storeu_si128((__m128i *)ctr, ctrv);
+  anquic_ecb_ks6(fc, ctr, (const uint8_t *)g->EKi, ks);
+  return 1;
+}
+
+/* Generic tail handling, kept out of line so the common fast paths have a
+ * small register/stack footprint.  All AES blocks and GHASH multiplications
+ * are OpenSSL routines; this function also encrypts the deferred EK0 block
+ * and emits the tag. */
+static __attribute__((noinline)) void
+anquic_gcm_tail_cold(AnqFastCtx *fc, AnqGcmCtx *g, const uint8_t *src,
+                     uint8_t *dst, size_t tail_len, int enc,
+                     uint64_t aad_len, uint64_t total_len,
+                     uint8_t tag[16]) {
   AnqGhashFn gh = g->ghash;
   uint8_t *yi = (uint8_t *)g->Yi;
-  size_t full = tail_len & ~(size_t)15;
-  size_t rem = tail_len - full;
   uint64_t ab = __builtin_bswap64(aad_len << 3);
   uint64_t cb = __builtin_bswap64(total_len << 3);
+  size_t full = tail_len & ~(size_t)15;
+  size_t rem = tail_len - full;
   if (tail_len < 96) {
     uint8_t buf[112];
     size_t blocks = full >> 4;
     size_t padded = (tail_len + 15) & ~(size_t)15;
     if (enc) {
-      if (wide_ok) {
-        size_t nblocks = blocks + (rem ? 1 : 0);
-        if (nblocks)
-          aesni_ctr32_encrypt_blocks(src, dst, nblocks, &fc->aes, yi);
-        anquic_gcm_ctr_add(yi, (uint32_t)nblocks);
-        if (full) anquic_copy_blocks(buf, dst, full);
-        if (rem) anquic_copy_partial16(buf + full, dst + full, rem);
-      } else {
-        uint8_t ks[16];
-        if (rem) {
-          uint8_t yi_p[16];
-          memcpy(yi_p, yi, 16);
-          anquic_gcm_ctr_add(yi_p, (uint32_t)blocks);
-          aesni_encrypt(yi_p, ks, &fc->aes);
-        }
-        if (full)
-          aesni_ctr32_encrypt_blocks(src, dst, blocks, &fc->aes, yi);
-        anquic_gcm_ctr_add(yi, (uint32_t)(blocks + (rem ? 1 : 0)));
-        if (full) anquic_copy_blocks(buf, dst, full);
-        if (rem) {
-          memset(buf + full, 0, 16);
-          anquic_gcm_tail_block_ks(src + full, dst + full, rem, 1,
-                                   buf + full, ks);
-        }
+      uint8_t ks[16];
+      if (rem) {
+        uint8_t yi_p[16];
+        memcpy(yi_p, yi, 16);
+        anquic_gcm_ctr_add(yi_p, (uint32_t)blocks);
+        aesni_encrypt(yi_p, ks, &fc->aes);
       }
-      memcpy(buf + padded, &ab, 8);
-      memcpy(buf + padded + 8, &cb, 8);
+      if (full)
+        aesni_ctr32_encrypt_blocks(src, dst, blocks, &fc->aes, yi);
+      if (full) anquic_copy_blocks(buf, dst, full);
+      if (rem) {
+        anquic_gcm_tail_block_ks(src + full, dst + full, rem, 1,
+                                 buf + full, ks);
+      }
+      _mm_storeu_si128((__m128i *)(buf + padded),
+                       _mm_set_epi64x((long long)cb, (long long)ab));
       gh(g->Xi, g->Htable, buf, padded + 16);
     } else {
       if (full) anquic_copy_blocks(buf, src, full);
       if (rem) anquic_copy_partial16(buf + full, src + full, rem);
-      memcpy(buf + padded, &ab, 8);
-      memcpy(buf + padded + 8, &cb, 8);
-      if (wide_ok) {
-        size_t nblocks = blocks + (rem ? 1 : 0);
-        if (nblocks)
-          aesni_ctr32_encrypt_blocks(src, dst, nblocks, &fc->aes, yi);
-        anquic_gcm_ctr_add(yi, (uint32_t)nblocks);
-        gh(g->Xi, g->Htable, buf, padded + 16);
-      } else {
-        uint8_t ks[16];
-        if (rem) {
-          uint8_t yi_p[16];
-          memcpy(yi_p, yi, 16);
-          anquic_gcm_ctr_add(yi_p, (uint32_t)blocks);
-          aesni_encrypt(yi_p, ks, &fc->aes);
-        }
-        gh(g->Xi, g->Htable, buf, padded + 16);
-        if (full)
-          aesni_ctr32_encrypt_blocks(src, dst, blocks, &fc->aes, yi);
-        anquic_gcm_ctr_add(yi, (uint32_t)(blocks + (rem ? 1 : 0)));
-        if (rem) {
-          anquic_gcm_tail_block_ks(src + full, dst + full, rem, 0,
-                                   buf + full, ks);
-        }
+      _mm_storeu_si128((__m128i *)(buf + padded),
+                       _mm_set_epi64x((long long)cb, (long long)ab));
+      uint8_t ks[16];
+      if (rem) {
+        uint8_t yi_p[16];
+        memcpy(yi_p, yi, 16);
+        anquic_gcm_ctr_add(yi_p, (uint32_t)blocks);
+        aesni_encrypt(yi_p, ks, &fc->aes);
+      }
+      gh(g->Xi, g->Htable, buf, padded + 16);
+      if (full)
+        aesni_ctr32_encrypt_blocks(src, dst, blocks, &fc->aes, yi);
+      if (rem) {
+        anquic_gcm_tail_block_ks(src + full, dst + full, rem, 0,
+                                 buf + full, ks);
       }
     }
   } else {
@@ -745,8 +852,8 @@ anquic_gcm_tail_finish(AnqFastCtx *fc, AnqGcmCtx *g, const uint8_t *src,
     if (rem) {
       uint8_t fin[32];
       anquic_gcm_tail_block(fc, g, src, dst, rem, enc, fin);
-      memcpy(fin + 16, &ab, 8);
-      memcpy(fin + 24, &cb, 8);
+      _mm_storeu_si128((__m128i *)(fin + 16),
+                       _mm_set_epi64x((long long)cb, (long long)ab));
       gh(g->Xi, g->Htable, fin, 32);
     } else {
       uint8_t fin[16];
@@ -755,29 +862,119 @@ anquic_gcm_tail_finish(AnqFastCtx *fc, AnqGcmCtx *g, const uint8_t *src,
       gh(g->Xi, g->Htable, fin, 16);
     }
   }
-  uint64_t t0 = g->Xi[0] ^ g->EK0[0];
-  uint64_t t1 = g->Xi[1] ^ g->EK0[1];
-  memcpy(tag, &t0, 8);
-  memcpy(tag + 8, &t1, 8);
+  anquic_gcm_ek0_encrypt(fc, g);
+  anquic_gcm_emit_tag(g, (const uint8_t *)g->EK0, tag);
+}
+
+static inline __attribute__((always_inline)) void
+anquic_gcm_tail_finish(AnqFastCtx *fc, AnqGcmCtx *g, const uint8_t *src,
+                       uint8_t *dst, size_t tail_len, int enc,
+                       uint64_t aad_len, uint64_t total_len,
+                       uint8_t tag[16], uint8_t work[96],
+                       const uint8_t *pre_ks) {
+  uint64_t ab = __builtin_bswap64(aad_len << 3);
+  uint64_t cb = __builtin_bswap64(total_len << 3);
+  if (tail_len < 16) {
+    if (tail_len == 0) {
+      anquic_gcm_ek0_encrypt(fc, g);
+      uint8_t fin[16];
+      memcpy(fin, &ab, 8);
+      memcpy(fin + 8, &cb, 8);
+      g->ghash(g->Xi, g->Htable, fin, 16);
+      anquic_gcm_emit_tag(g, (const uint8_t *)g->EK0, tag);
+    } else {
+      uint8_t fin[32];
+      const uint8_t *ks;
+      if (pre_ks) {
+        ks = pre_ks;
+      } else {
+        /* Yi and EKi are adjacent: the AES-ECB call produces the tail
+         * keystream in Yi and the encrypted EK0 block in EKi. */
+        aesni_ecb_encrypt((const uint8_t *)g->Yi, (uint8_t *)g->Yi, 32,
+                          &fc->aes, 1);
+        ks = (const uint8_t *)g->Yi;
+      }
+      anquic_gcm_tail_block_ks(src, dst, tail_len, enc, fin, ks);
+      _mm_storeu_si128((__m128i *)(fin + 16),
+                       _mm_set_epi64x((long long)cb, (long long)ab));
+      g->ghash(g->Xi, g->Htable, fin, 32);
+      anquic_gcm_emit_tag(
+          g, pre_ks ? (pre_ks + 16) : (const uint8_t *)g->EKi, tag);
+    }
+  } else if (tail_len > 64 && tail_len < 80) {
+    size_t rem = tail_len - 64;
+    uint8_t *buf = work;
+    const uint8_t *ks;
+    if (pre_ks) {
+      ks = pre_ks;
+    } else {
+      anquic_ecb_ks6(fc, (const uint8_t *)g->Yi, (const uint8_t *)g->EKi, buf);
+      ks = buf;
+    }
+    _mm_storeu_si128((__m128i *)g->EK0,
+                     _mm_loadu_si128((const __m128i *)(ks + 80)));
+#if defined(__AVX2__)
+    if (enc) {
+      for (size_t b = 0; b < 4; b += 2) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + b * 16));
+        __m256i k = _mm256_loadu_si256((const __m256i *)(ks + b * 16));
+        __m256i o = _mm256_xor_si256(v, k);
+        _mm256_storeu_si256((__m256i *)(dst + b * 16), o);
+        _mm256_storeu_si256((__m256i *)(buf + b * 16), o);
+      }
+    } else {
+      for (size_t b = 0; b < 4; b += 2) {
+        __m256i c = _mm256_loadu_si256((const __m256i *)(src + b * 16));
+        __m256i k = _mm256_loadu_si256((const __m256i *)(ks + b * 16));
+        _mm256_storeu_si256((__m256i *)(buf + b * 16), c);
+        _mm256_storeu_si256((__m256i *)(dst + b * 16),
+                            _mm256_xor_si256(c, k));
+      }
+    }
+#else
+    if (enc) {
+      for (size_t b = 0; b < 4; b++) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(src + b * 16));
+        __m128i k = _mm_loadu_si128((const __m128i *)(ks + b * 16));
+        __m128i o = _mm_xor_si128(v, k);
+        _mm_storeu_si128((__m128i *)(dst + b * 16), o);
+        _mm_storeu_si128((__m128i *)(buf + b * 16), o);
+      }
+    } else {
+      for (size_t b = 0; b < 4; b++) {
+        __m128i c = _mm_loadu_si128((const __m128i *)(src + b * 16));
+        __m128i k = _mm_loadu_si128((const __m128i *)(ks + b * 16));
+        _mm_storeu_si128((__m128i *)(buf + b * 16), c);
+        _mm_storeu_si128((__m128i *)(dst + b * 16), _mm_xor_si128(c, k));
+      }
+    }
+#endif
+    anquic_gcm_tail_block_ks(src + 64, dst + 64, rem, enc, buf + 64, ks + 64);
+    _mm_storeu_si128((__m128i *)(buf + 80),
+                     _mm_set_epi64x((long long)cb, (long long)ab));
+    g->ghash(g->Xi, g->Htable, buf, 96);
+    anquic_gcm_emit_tag(g, (const uint8_t *)g->EK0, tag);
+  } else {
+    anquic_gcm_tail_cold(fc, g, src, dst, tail_len, enc, aad_len, total_len,
+                         tag);
+  }
 }
 
 static inline __attribute__((always_inline)) int anquic_gcm_seal_fast(
     AnqFastCtx *fc, AnqShimBytesHdr *pkt, uint64_t pn, uint64_t base,
     uint64_t aad_len, uint64_t pt_abs, uint64_t pt_len,
-    const uint8_t *src, int wide_ok) {
-  if (aad_len > ((uint64_t)1 << 61) ||
-      pt_len > (((uint64_t)1 << 36) - 32))
-    return 0;
+    const uint8_t *src) {
   AnqGcmCtx *g = (AnqGcmCtx *)fc->gcm;
   anquic_gcm_prepare(fc, g, pn, pkt->data + base, (size_t)aad_len);
   uint8_t *dst = pkt->data + pt_abs;
+  uint8_t work[96];
   size_t done = 0;
   if (pt_len >= 0x120) {
     done = aesni_gcm_encrypt(src, dst, (size_t)pt_len, &fc->aes, g, g->Xi);
   }
   anquic_gcm_tail_finish(fc, g, src + done, dst + done,
                          (size_t)pt_len - done, 1, aad_len, pt_len,
-                         dst + pt_len, wide_ok);
+                         dst + pt_len, work, NULL);
   pkt->len = (int64_t)(pt_abs + pt_len + 16);
   return 1;
 }
@@ -786,25 +983,32 @@ static inline __attribute__((always_inline)) int64_t
 anquic_gcm_open_fast(AnqFastCtx *fc, AnqShimBytesHdr *pkt, uint64_t pn,
                      uint64_t base, uint64_t aad_len, uint64_t ct_abs,
                      uint64_t ct_len) {
-  if (ct_len < 16) return -1;
+  /* open_packet guarantees ct_len >= 16 (see aad_abs/sample checks). */
   uint64_t clen = ct_len - 16;
-  if (aad_len > ((uint64_t)1 << 61) ||
-      clen > (((uint64_t)1 << 36) - 32))
-    return -1;
   AnqGcmCtx *g = (AnqGcmCtx *)fc->gcm;
-  anquic_gcm_prepare(fc, g, pn, pkt->data + base, (size_t)aad_len);
   uint8_t *ct = pkt->data + ct_abs;
   size_t done = 0;
+  uint8_t work[96];
+  const uint8_t *tks = NULL;
   if (clen >= 0x60) {
+    anquic_gcm_prepare_nonce(fc, g, pn);
+    if (anquic_gcm_precompute_tail(fc, g, (uint64_t)clen, work))
+      tks = work;
+    anquic_gcm_prepare_aad(g, pkt->data + base, (size_t)aad_len);
     done = aesni_gcm_decrypt(ct, ct, (size_t)clen, &fc->aes, g, g->Xi);
+  } else {
+    anquic_gcm_prepare(fc, g, pn, pkt->data + base, (size_t)aad_len);
   }
   uint8_t tag[16];
-  uint8_t orig_tag[16];
-  memcpy(orig_tag, ct + clen, 16);
-  anquic_gcm_tail_finish(fc, g, ct + done, ct + done, (size_t)clen - done, 0,
-                         aad_len, clen, tag, 1);
-  memcpy(ct + clen, orig_tag, 16);
-  if (CRYPTO_memcmp(tag, orig_tag, 16) != 0) return -1;
+  size_t tail_len = (size_t)clen - done;
+  anquic_gcm_tail_finish(fc, g, ct + done, ct + done, tail_len, 0,
+                         aad_len, clen, tag, work, tks);
+  uint64_t a0, a1, b0, b1;
+  memcpy(&a0, tag, 8);
+  memcpy(&a1, tag + 8, 8);
+  memcpy(&b0, ct + clen, 8);
+  memcpy(&b1, ct + clen + 8, 8);
+  if (((a0 ^ b0) | (a1 ^ b1)) != 0) return -1;
   return (int64_t)clen;
 }
 
@@ -813,10 +1017,9 @@ anquic_gcm_open_fast(AnqFastCtx *fc, AnqShimBytesHdr *pkt, uint64_t pn,
 static inline int anquic_gcm_seal_fast(AnqFastCtx *fc, AnqShimBytesHdr *pkt,
                                        uint64_t pn, uint64_t base,
                                        uint64_t aad_len, uint64_t pt_abs,
-                                       uint64_t pt_len, const uint8_t *src,
-                                       int wide_ok) {
+                                       uint64_t pt_len, const uint8_t *src) {
   (void)fc; (void)pkt; (void)pn; (void)base;
-  (void)aad_len; (void)pt_abs; (void)pt_len; (void)src; (void)wide_ok;
+  (void)aad_len; (void)pt_abs; (void)pt_len; (void)src;
   return 0;
 }
 
@@ -878,7 +1081,7 @@ int32_t anquic_aead_seal(int64_t cipher_h, int64_t pn_i, int64_t pkt_h,
   AnqFastCtx *fc = anquic_fast_ctx(cipher_h);
   if (fc && fc->gcm)
     return anquic_gcm_seal_fast(fc, pkt, (uint64_t)pn_i, base, aad_len, pt_abs,
-                                pt_len, pkt->data + pt_abs, 1);
+                                pt_len, pkt->data + pt_abs);
   if (aad_len > (uint64_t)INT_MAX || pt_len > (uint64_t)INT_MAX) return 0;
   return anquic_aead_seal_evp(cipher_h, pn_i, pkt, base, aad_len, pt_abs, pt_len);
 }
@@ -1067,32 +1270,33 @@ int32_t anquic_hp_protect(int64_t cipher_h, int64_t pkt_h, int64_t start_i,
 
 static inline __attribute__((always_inline)) int anquic_seal_apply_direct(
     AnqFastCtx *fc, AnqShimBytesHdr *pkt, uint64_t pn, uint64_t aad_len,
-    const uint8_t *src, uint64_t pt_len, uint64_t pn_len, int is_long,
-    int wide_ok) {
-  if (aad_len > ((uint64_t)1 << 61) ||
-      pt_len > (((uint64_t)1 << 36) - 32))
-    return 0;
+    const uint8_t *src, uint64_t pt_len, uint64_t pn_len, int is_long) {
   AnqGcmCtx *g = (AnqGcmCtx *)fc->gcm;
-  anquic_gcm_prepare(fc, g, pn, pkt->data, (size_t)aad_len);
   uint8_t *dst = pkt->data + aad_len;
   uint64_t pn_off = aad_len - pn_len;
   uint8_t mask[16];
+  uint8_t work[96];
   if (pt_len >= 0x120) {
+    anquic_gcm_prepare_nonce(fc, g, pn);
+    const uint8_t *tks = NULL;
+    if (anquic_gcm_precompute_tail(fc, g, pt_len, work)) tks = work;
+    anquic_gcm_prepare_aad(g, pkt->data, (size_t)aad_len);
     size_t done = aesni_gcm_encrypt(src, dst, (size_t)pt_len, &fc->aes, g,
                                     g->Xi);
-    /* The HP sample lies in the first fused chunk; start its AES block while
-     * the remaining tail GHASH/CTR work executes. */
-    anquic_fast_hp_mask(fc, dst + (4 - pn_len), mask);
+    /* Finish the tail GHASH first so the independent HP-mask AES block can
+     * overlap the PCLMUL tail work. */
     anquic_gcm_tail_finish(fc, g, src + done, dst + done, (size_t)pt_len - done,
-                           1, aad_len, pt_len, dst + pt_len, wide_ok);
+                           1, aad_len, pt_len, dst + pt_len, work, tks);
+    anquic_fast_hp_mask(fc, dst + (4 - pn_len), mask);
   } else {
+    anquic_gcm_prepare(fc, g, pn, pkt->data, (size_t)aad_len);
     anquic_gcm_tail_finish(fc, g, src, dst, (size_t)pt_len, 1, aad_len,
-                           pt_len, dst + pt_len, wide_ok);
+                           pt_len, dst + pt_len, work, NULL);
     anquic_fast_hp_mask(fc, pkt->data + pn_off + 4, mask);
   }
   pkt->len = (int64_t)(aad_len + pt_len + 16);
   uint8_t *pm = pkt->data;
-  pm[0] ^= (uint8_t)(mask[0] & (is_long ? 0x0f : 0x1f));
+  pm[0] ^= (uint8_t)(mask[0] & (0x1fU - ((uint32_t)is_long << 4)));
   uint8_t *pnb = pm + pn_off;
   if (pn_len == 4) {
     uint32_t v, m;
@@ -1106,53 +1310,95 @@ static inline __attribute__((always_inline)) int anquic_seal_apply_direct(
   return 1;
 }
 
+/* Common 8-byte-DCID, 4-byte-PN, offset-0 fast paths.  aad_len is a
+ * compile-time constant in each helper, so the GCM AAD mask, length block
+ * and header-protection constants fold into the hot path. */
+int32_t anquic_seal_short8_fast(int64_t cipher_h, int64_t pn_i, int64_t pkt_h,
+                                int64_t dcid_le, int64_t first_len,
+                                int64_t payload_h) {
+  /* wire.seal_short supplies valid bytes handles, an initialized cipher
+   * handle, and first_len = first_byte | (pt_len << 8). */
+  AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
+  AnqShimBytesHdr *ph = (AnqShimBytesHdr *)(uintptr_t)payload_h;
+  AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
+  uint64_t fl = (uint64_t)first_len;
+  uint64_t first = fl & 0xff;
+  uint64_t pt_len = fl >> 8;
+  if (pt_len > (uint64_t)ph->len) return 0;
+  uint64_t total = pt_len + 29;
+  if (pkt->len != 0 || (uint64_t)pkt->cap < total) return 0;
+  AnqFastCtx *fc;
+  memcpy(&fc, ch->data + ANQ_CIPHER_FAST, sizeof(fc));
+  if (!fc) return 0;
+  uint8_t *p = pkt->data;
+  p[0] = (uint8_t)first;
+  uint64_t dw = (uint64_t)dcid_le;
+  memcpy(p + 1, &dw, 8);
+  uint32_t be = __builtin_bswap32((uint32_t)pn_i);
+  memcpy(p + 9, &be, 4);
+  if (!anquic_seal_apply_direct(fc, pkt, (uint64_t)pn_i, 13, ph->data, pt_len,
+                                4, 0))
+    return 0;
+  return (int32_t)total;
+}
+
 /* Fast path for 8-byte-DCID short headers written at offset 0. */
 int32_t anquic_seal_short8(int64_t cipher_h, int64_t pn_i, int64_t pkt_h,
                            int64_t dcid_le, int64_t first_i,
                            int64_t payload_h, int64_t payload_off_i,
                            int64_t pt_len_i, int64_t pn_len_i) {
   uint64_t pn_len = (uint64_t)pn_len_i;
-  if (pn_len - 1 >= 4 || ((uint64_t)(payload_off_i | pt_len_i | pn_i) >> 63) ||
-      (uint64_t)first_i > 255)
+  if ((((uint64_t)(pkt_h - 1) | (uint64_t)(payload_h - 1) |
+        (uint64_t)(cipher_h - 1)) >> 63) != 0)
     return 0;
-  AnqShimBytesHdr *pkt = anquic_shim_hdr(pkt_h);
-  AnqShimBytesHdr *ph = anquic_shim_hdr(payload_h);
-  if (!pkt || !pkt->data || !ph || !ph->data) return 0;
+  AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
+  AnqShimBytesHdr *ph = (AnqShimBytesHdr *)(uintptr_t)payload_h;
+  AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
+  /* Callers (wire.seal_short) pass valid bytes handles, an initialized
+   * cipher handle and pn_len in 1..4. */
   uint64_t pt_len = (uint64_t)pt_len_i, poff = (uint64_t)payload_off_i;
+  if (ch->cap < (int64_t)(ANQ_CIPHER_FAST + 8)) return 0;
   uint64_t aad_len = 9 + pn_len;
   uint64_t total = aad_len + pt_len + 16;
   if (poff > (uint64_t)ph->len || pt_len > (uint64_t)ph->len - poff)
     return 0;
-  if (pkt->len != 0 || (uint64_t)pkt->cap < total) return 0;
-  if (total < 29) return 0;
-  AnqFastCtx *fc = anquic_fast_ctx(cipher_h);
-  if (!fc || !fc->gcm) return 0;
+  if (pkt->len != 0 || pt_len + pn_len < 4 ||
+      (uint64_t)pkt->cap < total)
+    return 0;
+  AnqFastCtx *fc;
+  memcpy(&fc, ch->data + ANQ_CIPHER_FAST, sizeof(fc));
+  if (!fc) return 0;
   uint8_t *p = pkt->data;
-  p[0] = (uint8_t)first_i;
   uint64_t dw = (uint64_t)dcid_le;
-  memcpy(p + 1, &dw, 8);
   uint64_t pn = (uint64_t)pn_i;
   if (pn_len == 4) {
-    uint32_t be = __builtin_bswap32((uint32_t)pn);
-    memcpy(p + 9, &be, 4);
-  } else if (pn_len == 2) {
-    p[9] = (uint8_t)(pn >> 8);
-    p[10] = (uint8_t)pn;
-  } else if (pn_len == 1) {
-    p[9] = (uint8_t)pn;
+    uint64_t h0 = (uint64_t)(uint8_t)first_i |
+                  ((dw & 0x00ffffffffffffffULL) << 8);
+    uint64_t h1 = (dw >> 56) |
+                  ((uint64_t)__builtin_bswap32((uint32_t)pn) << 8);
+    memcpy(p, &h0, 8);
+    memcpy(p + 8, &h1, 8);
   } else {
-    p[9] = (uint8_t)(pn >> 16);
-    p[10] = (uint8_t)(pn >> 8);
-    p[11] = (uint8_t)pn;
+    p[0] = (uint8_t)first_i;
+    memcpy(p + 1, &dw, 8);
+    if (pn_len == 2) {
+      p[9] = (uint8_t)(pn >> 8);
+      p[10] = (uint8_t)pn;
+    } else if (pn_len == 1) {
+      p[9] = (uint8_t)pn;
+    } else {
+      p[9] = (uint8_t)(pn >> 16);
+      p[10] = (uint8_t)(pn >> 8);
+      p[11] = (uint8_t)pn;
+    }
   }
-  int wide = (ph->cap >= 0) && ((uint64_t)ph->cap >= poff + pt_len + 15);
   if (!anquic_seal_apply_direct(fc, pkt, pn, aad_len, ph->data + poff, pt_len,
-                                pn_len, 0, wide))
+                                pn_len, 0))
     return 0;
-  return 1;
+  return (int32_t)total;
 }
 
-static inline uint64_t anquic_put_varint(uint8_t *p, uint64_t v) {
+static inline __attribute__((always_inline)) uint64_t anquic_put_varint(uint8_t *p, uint64_t v) {
   if (v < 64) {
     p[0] = (uint8_t)v;
     return 1;
@@ -1174,60 +1420,107 @@ static inline uint64_t anquic_put_varint(uint8_t *p, uint64_t v) {
   return 8;
 }
 
+int32_t anquic_seal_long8_init_fast(int64_t cipher_h, int64_t pn_i,
+                                    int64_t pkt_h, int64_t dcid_le,
+                                    int64_t payload_h, int64_t pt_len_i) {
+  /* wire.seal_long dispatches here only for valid handles and payload
+   * lengths in [44, 16363]. */
+  AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
+  AnqShimBytesHdr *ph = (AnqShimBytesHdr *)(uintptr_t)payload_h;
+  AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
+  uint64_t pt_len = (uint64_t)pt_len_i;
+  if (pt_len > (uint64_t)ph->len) return 0;
+  uint64_t total = pt_len + 38;
+  if (pkt->len != 0 || (uint64_t)pkt->cap < total) return 0;
+  AnqFastCtx *fc;
+  memcpy(&fc, ch->data + ANQ_CIPHER_FAST, sizeof(fc));
+  if (!fc) return 0;
+  uint8_t *p = pkt->data;
+  uint64_t dw = (uint64_t)dcid_le;
+  uint64_t h0 = 0xc3ULL | (1ULL << 32) | (8ULL << 40) |
+                ((dw & 0xffffULL) << 48);
+  uint64_t h1 = (dw >> 16) & 0x0000ffffffffffffULL;
+  memcpy(p, &h0, 8);
+  memcpy(p + 8, &h1, 8);
+  uint64_t inner = pt_len + 20;
+  p[16] = (uint8_t)(0x40 | (inner >> 8));
+  p[17] = (uint8_t)inner;
+  uint32_t be = __builtin_bswap32((uint32_t)pn_i);
+  memcpy(p + 18, &be, 4);
+  if (!anquic_seal_apply_direct(fc, pkt, (uint64_t)pn_i, 22, ph->data, pt_len,
+                                4, 1))
+    return 0;
+  return (int32_t)total;
+}
+
 /* Fast path for long headers with 8-byte DCID, empty SCID and empty token
  * (Initial ptype 0, Handshake ptype 2), written at offset 0. */
 int32_t anquic_seal_long8(int64_t cipher_h, int64_t pn_i, int64_t pkt_h,
                           int64_t ptype_i, int64_t dcid_le,
                           int64_t pn_len_i, int64_t payload_h,
                           int64_t payload_off_i, int64_t pt_len_i) {
-  if ((ptype_i != 0 && ptype_i != 2) || ((uint64_t)pn_len_i - 1 >= 4) ||
-      ((uint64_t)(payload_off_i | pt_len_i | pn_i) >> 63))
+  if ((((uint64_t)(pkt_h - 1) | (uint64_t)(payload_h - 1) |
+        (uint64_t)(cipher_h - 1)) >> 63) != 0)
     return 0;
-  AnqShimBytesHdr *pkt = anquic_shim_hdr(pkt_h);
-  AnqShimBytesHdr *ph = anquic_shim_hdr(payload_h);
-  if (!pkt || !pkt->data || !ph || !ph->data) return 0;
+  AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
+  AnqShimBytesHdr *ph = (AnqShimBytesHdr *)(uintptr_t)payload_h;
+  AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
+  /* Callers (wire.seal_long) pass valid bytes handles, an initialized
+   * cipher handle, ptype 0/2 and pn_len in 1..4. */
   uint64_t pt_len = (uint64_t)pt_len_i, poff = (uint64_t)payload_off_i;
   uint64_t pn_len = (uint64_t)pn_len_i;
+  if (ch->cap < (int64_t)(ANQ_CIPHER_FAST + 8)) return 0;
   if (poff > (uint64_t)ph->len || pt_len > (uint64_t)ph->len - poff)
     return 0;
+  if (pt_len > ((1ULL << 30) - 21)) return 0;
   uint64_t inner = pn_len + pt_len + 16;
-  if (inner >= 1073741824ULL) return 0;
   uint64_t vlen = inner < 64 ? 1 : inner < 16384 ? 2 : 4;
   uint64_t aad_len = (ptype_i == 0 ? 16 : 15) + vlen + pn_len;
   uint64_t total = aad_len + pt_len + 16;
-  if (pt_len > (uint64_t)INT32_MAX) return 0;
-  if (pkt->len != 0 || (uint64_t)pkt->cap < total) return 0;
-  uint64_t pn_off = aad_len - pn_len;
-  if (total < pn_off + 4 + 16) return 0;
-  AnqFastCtx *fc = anquic_fast_ctx(cipher_h);
-  if (!fc || !fc->gcm) return 0;
+  if (pkt->len != 0 || pt_len + pn_len < 4 ||
+      (uint64_t)pkt->cap < total)
+    return 0;
+  AnqFastCtx *fc;
+  memcpy(&fc, ch->data + ANQ_CIPHER_FAST, sizeof(fc));
+  if (!fc) return 0;
   uint8_t *p = pkt->data;
-  p[0] = (uint8_t)(0xc0 | ((ptype_i & 3) << 4) | (pn_len - 1));
-  p[1] = 0; p[2] = 0; p[3] = 0; p[4] = 1;
-  p[5] = 8;
   uint64_t dw = (uint64_t)dcid_le;
-  memcpy(p + 6, &dw, 8);
-  p[14] = 0;
-  uint64_t off = 15;
-  if (ptype_i == 0) p[off++] = 0;
-  off += anquic_put_varint(p + off, inner);
   uint64_t pn = (uint64_t)pn_i;
-  if (pn_len == 4) {
+  if (ptype_i == 0 && pn_len == 4 && (inner - 64) < (16320ULL)) {
+    uint64_t h0 = 0xc3ULL | (1ULL << 32) | (8ULL << 40) |
+                  ((dw & 0xffffULL) << 48);
+    uint64_t h1 = (dw >> 16) & 0x0000ffffffffffffULL;
+    memcpy(p, &h0, 8);
+    memcpy(p + 8, &h1, 8);
+    p[16] = (uint8_t)(0x40 | (inner >> 8));
+    p[17] = (uint8_t)inner;
     uint32_t be = __builtin_bswap32((uint32_t)pn);
-    memcpy(p + off, &be, 4);
-  } else if (pn_len == 2) {
-    p[off] = (uint8_t)(pn >> 8);
-    p[off + 1] = (uint8_t)pn;
-  } else if (pn_len == 1) {
-    p[off] = (uint8_t)pn;
+    memcpy(p + 18, &be, 4);
   } else {
-    p[off] = (uint8_t)(pn >> 16);
-    p[off + 1] = (uint8_t)(pn >> 8);
-    p[off + 2] = (uint8_t)pn;
+    p[0] = (uint8_t)(0xc0 | ((ptype_i & 3) << 4) | (pn_len - 1));
+    p[1] = 0; p[2] = 0; p[3] = 0; p[4] = 1;
+    p[5] = 8;
+    memcpy(p + 6, &dw, 8);
+    p[14] = 0;
+    uint64_t off = 15;
+    if (ptype_i == 0) p[off++] = 0;
+    off += anquic_put_varint(p + off, inner);
+    if (pn_len == 4) {
+      uint32_t be = __builtin_bswap32((uint32_t)pn);
+      memcpy(p + off, &be, 4);
+    } else if (pn_len == 2) {
+      p[off] = (uint8_t)(pn >> 8);
+      p[off + 1] = (uint8_t)pn;
+    } else if (pn_len == 1) {
+      p[off] = (uint8_t)pn;
+    } else {
+      p[off] = (uint8_t)(pn >> 16);
+      p[off + 1] = (uint8_t)(pn >> 8);
+      p[off + 2] = (uint8_t)pn;
+    }
   }
-  int wide = (ph->cap >= 0) && ((uint64_t)ph->cap >= poff + pt_len + 15);
   if (!anquic_seal_apply_direct(fc, pkt, pn, aad_len, ph->data + poff, pt_len,
-                                pn_len, 1, wide))
+                                pn_len, 1))
     return 0;
   return (int32_t)total;
 }
@@ -1264,10 +1557,8 @@ int32_t anquic_seal_packet(int64_t cipher_h, int64_t pn_i, int64_t pkt_h,
     } else {
       src = ph->data + poff;
     }
-    int wide = (src == pkt->data + pt_abs) ||
-               ((ph->cap >= 0) && ((uint64_t)ph->cap >= poff + pt_len + 15));
     if (!anquic_gcm_seal_fast(fc, pkt, (uint64_t)pn_i, 0, aad_len, pt_abs,
-                              pt_len, src, wide))
+                              pt_len, src))
       return 0;
     uint8_t *pm = pkt->data;
     uint8_t mask[16];
@@ -1294,23 +1585,101 @@ int32_t anquic_seal_packet(int64_t cipher_h, int64_t pn_i, int64_t pkt_h,
                            pkt->len);
 }
 
+static inline __attribute__((always_inline)) uint64_t
+anquic_reconstruct_pn(uint64_t trunc, uint64_t pn_len, int64_t largest_i,
+                      int32_t has_largest) {
+  if (!has_largest) return trunc;
+  uint64_t expected = (uint64_t)largest_i + 1;
+  unsigned pn_bits = (unsigned)(pn_len * 8);
+  uint64_t win = (uint64_t)1 << pn_bits;
+  uint64_t half = win >> 1;
+  uint64_t wmask = win - 1;
+  uint64_t cand = (expected & ~wmask) | (trunc & wmask);
+  if ((uint64_t)(cand + half) <= expected &&
+      cand < ((uint64_t)1 << 62) - win)
+    return cand + win;
+  if (cand > (uint64_t)(expected + half) && cand >= win) return cand - win;
+  return cand;
+}
+
+/* Common offset-0 open paths: 8-byte-DCID long header (pn_off 18, aad 22)
+ * and short header (pn_off 9, aad 13) with a 4-byte packet number.  Keeping
+ * aad_len/start/is_long compile-time constants folds the GCM AAD/header
+ * handling; non-4-byte PN packets return -1 before mutating the packet so
+ * the caller can fall back to the generic path. */
+static inline __attribute__((always_inline)) int32_t
+anquic_open_shape_impl(AnqShimBytesHdr *pkt, AnqShimBytesHdr *ch,
+                       uint64_t end_off, int64_t largest_i,
+                       int32_t has_largest, uint64_t pn_off, int is_long,
+                       uint64_t aad_len) {
+  if (pn_off > end_off || end_off - pn_off < 20) return 0;
+  uint64_t cap = (uint64_t)pkt->cap, len = (uint64_t)pkt->len;
+  if (__builtin_expect(end_off > cap || len == 0, 0)) return 0;
+  uint8_t *pd = pkt->data;
+  uint8_t mask[16];
+  AnqFastCtx *fc;
+  memcpy(&fc, ch->data + ANQ_CIPHER_FAST, sizeof(fc));
+  if (__builtin_expect(fc == NULL, 0)) return -1;
+  anquic_fast_hp_mask(fc, pd + pn_off + 4, mask);
+  uint64_t first = (uint64_t)pd[0] ^
+                   ((uint64_t)mask[0] &
+                    (0x1fULL - ((uint64_t)(uint32_t)is_long << 4)));
+  uint64_t pn_len = (first & 3) + 1;
+  if (__builtin_expect(pn_len != 4, 0)) return -1;
+  if (pn_off + 4 > len) return 0;
+  pd[0] = (uint8_t)first;
+  uint32_t v, m;
+  memcpy(&v, pd + pn_off, 4);
+  memcpy(&m, mask + 1, 4);
+  v ^= m;
+  memcpy(pd + pn_off, &v, 4);
+  uint64_t trunc = __builtin_bswap32(v);
+  uint64_t pn = anquic_reconstruct_pn(trunc, 4, largest_i, has_largest);
+  uint64_t ct_len = end_off - aad_len;
+  int64_t clen = anquic_gcm_open_fast(fc, pkt, pn, 0, aad_len, aad_len,
+                                      ct_len);
+  if (clen < 0) return 0;
+  uint8_t *res = ch->data + 256;
+  uint64_t w0 = pn;
+  uint64_t w1 = ((uint64_t)clen << 32) | (first << 8) | 4;
+  memcpy(res, &w0, 8);
+  memcpy(res + 8, &w1, 8);
+  return 1;
+}
+
+int32_t anquic_open_packet_long0(int64_t cipher_h, int64_t pkt_h,
+                                  int64_t end_off_i, int64_t largest_i,
+                                  int32_t has_largest) {
+  AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
+  AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
+  return anquic_open_shape_impl(pkt, ch, (uint64_t)end_off_i, largest_i,
+                                has_largest, 18, 1, 22);
+}
+
+int32_t anquic_open_packet_short0(int64_t cipher_h, int64_t pkt_h,
+                                  int64_t end_off_i, int64_t largest_i,
+                                  int32_t has_largest) {
+  AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
+  AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
+  return anquic_open_shape_impl(pkt, ch, (uint64_t)end_off_i, largest_i,
+                                has_largest, 9, 0, 13);
+}
+
 int32_t anquic_open_packet(int64_t cipher_h, int64_t pkt_h, int64_t start_i,
                            int64_t pn_off_i, int64_t end_off_i, int32_t is_long,
                            int64_t largest_i, int32_t has_largest) {
-  AnqShimBytesHdr *pkt = anquic_shim_hdr(pkt_h);
-  AnqShimBytesHdr *ch = anquic_shim_hdr(cipher_h);
-  if (__builtin_expect(!pkt || !pkt->data || !ch || !ch->data ||
-                           ch->cap < 272, 0))
+  if (__builtin_expect(((uint64_t)(pkt_h - 1) |
+                        (uint64_t)(cipher_h - 1)) >> 63, 0))
     return 0;
-  if (__builtin_expect(((uint64_t)start_i | (uint64_t)pn_off_i |
-                        (uint64_t)end_off_i) >> 63, 0))
-    return 0;
+  AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
+  AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
+  if (__builtin_expect(ch->cap < 272, 0)) return 0;
   uint64_t start = (uint64_t)start_i, pn_off = (uint64_t)pn_off_i;
   uint64_t end_off = (uint64_t)end_off_i;
+  if (pn_off > end_off || end_off - pn_off < 20) return 0;
   uint64_t sample_off = pn_off + 4;
   uint64_t cap = (uint64_t)pkt->cap, len = (uint64_t)pkt->len;
-  if (__builtin_expect(end_off < sample_off + 16 || end_off > cap ||
-                           start >= len, 0))
+  if (__builtin_expect(end_off > cap || start >= len, 0))
     return 0;
   uint8_t *pd = pkt->data;
 
@@ -1323,7 +1692,8 @@ int32_t anquic_open_packet(int64_t cipher_h, int64_t pkt_h, int64_t start_i,
     return 0;
 
   uint64_t first = (uint64_t)pd[start] ^
-                   ((uint64_t)mask[0] & (is_long ? 0x0fULL : 0x1fULL));
+                   ((uint64_t)mask[0] &
+                    (0x1fULL - ((uint64_t)(uint32_t)is_long << 4)));
   uint64_t pn_len = (first & 3) + 1;
   uint64_t aad_abs = pn_off + pn_len;
   if (__builtin_expect(aad_abs < start || aad_abs > len, 0)) return 0;
@@ -1349,31 +1719,14 @@ int32_t anquic_open_packet(int64_t cipher_h, int64_t pkt_h, int64_t start_i,
   /* RFC 9000 Appendix A.3 packet-number reconstruction.  With no largest
    * received PN the expected base is zero and a truncated PN shorter than
    * 2^(8*n) maps to itself. */
-  uint64_t pn;
-  if (!has_largest) {
-    pn = trunc;
-  } else {
-    uint64_t expected = (uint64_t)largest_i + 1;
-    unsigned pn_bits = (unsigned)(pn_len * 8);
-    uint64_t win = (uint64_t)1 << pn_bits;
-    uint64_t half = win >> 1;
-    uint64_t wmask = win - 1;
-    uint64_t cand = (expected & ~wmask) | (trunc & wmask);
-    if ((uint64_t)(cand + half) <= expected &&
-        cand < ((uint64_t)1 << 62) - win)
-      pn = cand + win;
-    else if (cand > (uint64_t)(expected + half) && cand >= win)
-      pn = cand - win;
-    else
-      pn = cand;
-  }
+  uint64_t pn = anquic_reconstruct_pn(trunc, pn_len, largest_i, has_largest);
 
   uint64_t aad_len = aad_abs - start;
   uint64_t ct_len = end_off - aad_abs;
   uint64_t ct_abs = aad_abs;
 
   int64_t clen;
-  if (fc && fc->gcm) {
+  if (fc) {
     clen = anquic_gcm_open_fast(fc, pkt, pn, start, aad_len, ct_abs, ct_len);
   } else {
     if (aad_len > (uint64_t)INT_MAX || ct_len - 16 > (uint64_t)INT_MAX)

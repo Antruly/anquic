@@ -382,6 +382,38 @@
       (ret c-int32)
       (effects alloc)
       (unwind none))
+    (fn seal_short8_fast
+      (symbol "anquic_seal_short8_fast")
+      (params
+        (cipher c-int64) (pn c-int64) (pkt c-int64) (dcid_le c-int64)
+        (first_len c-int64) (payload_h c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn seal_long8_init
+      (symbol "anquic_seal_long8_init_fast")
+      (params
+        (cipher c-int64) (pn c-int64) (pkt c-int64) (dcid_le c-int64)
+        (payload_h c-int64) (pt_len c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn open_packet_long0
+      (symbol "anquic_open_packet_long0")
+      (params
+        (cipher c-int64) (pkt c-int64) (end_off c-int64)
+        (largest c-int64) (has_largest c-int32))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn open_packet_short0
+      (symbol "anquic_open_packet_short0")
+      (params
+        (cipher c-int64) (pkt c-int64) (end_off c-int64)
+        (largest c-int64) (has_largest c-int32))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
     (fn hp_unprotect
       (symbol "anquic_hp_unprotect")
       (params
