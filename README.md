@@ -226,24 +226,27 @@ anquic/ngtcp2).  Step 1 target is ≥1.2×; Step 2 is ≥1.3×.
 
 | Workload | Unit | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | Step 1 | Step 2 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| pkt_parse_1rtt | ns/pkt | 230.08 / 193.60 | 111.04 / 94.80 | 221.44 / 190.27 | 110.36 / 93.67 | 2.07x | pass | pass |
-| pkt_build_1rtt | ns/pkt | 180.86 / 150.62 | 101.58 / 86.17 | 179.11 / 149.57 | 101.21 / 85.75 | 1.78x | pass | pass |
-| frame_parse_stream | ns/frame | 21.20 / 16.67 | 7.63 / 6.31 | 23.22 / 19.35 | 8.39 / 7.28 | 2.78x | pass | pass |
-| initial_handshake | ns/op | 972.71 / 813.40 | 709.60 / 628.51 | 978.08 / 815.27 | 721.09 / 613.07 | 1.37x | pass | pass |
-| hkdf_expand_label | ns/op | 1639.97 / 1380.95 | 205.53 / 171.65 | 1660.92 / 1407.61 | 202.40 / 172.01 | 7.98x | pass | pass |
-| stream_reassembly | MB/s | 8290.30 / 5597.98 | 14273.32 / 11234.55 | 8179.44 / 6167.58 | 14146.31 / 10754.88 | 1.72x | pass | pass |
-| ack_process | ns/op | 2148.89 / 1801.04 | 781.27 / 673.83 | 2149.81 / 1796.98 | 818.32 / 687.17 | 2.75x | pass | pass |
-| session_throughput | MB/s | 1189.54 / 684.18 | 1641.12 / 784.93 | 1197.55 / 671.16 | 1629.79 / 817.71 | 1.38x | pass | pass |
-| Max RSS | KiB | 9916 | 9684 | 9956 | 9684 | — | — | — |
+| pkt_parse_1rtt | ns/pkt | 214.17 / 191.21 | 109.34 / 98.12 | 210.48 / 184.29 | 114.50 / 102.84 | 1.96x | pass | pass |
+| pkt_build_1rtt | ns/pkt | 172.91 / 150.16 | 76.33 / 68.38 | 166.13 / 150.81 | 79.81 / 70.99 | 2.27x | pass | pass |
+| frame_parse_stream | ns/frame | 20.25 / 16.58 | 7.27 / 6.13 | 21.23 / 19.38 | 7.94 / 7.41 | 2.79x | pass | pass |
+| initial_handshake | ns/op | 911.72 / 811.79 | 575.00 / 512.35 | 925.04 / 823.81 | 582.10 / 531.38 | 1.59x | pass | pass |
+| hkdf_expand_label | ns/op | 1552.37 / 1377.93 | 193.64 / 173.05 | 1594.59 / 1395.39 | 194.15 / 171.62 | 8.02x | pass | pass |
+| stream_reassembly | MB/s | 8764.15 / 5880.10 | 15228.06 / 12865.65 | 8837.31 / 6830.23 | 14843.27 / 11948.32 | 1.74x | pass | pass |
+| ack_process | ns/op | 2050.38 / 1827.68 | 762.33 / 684.30 | 2050.79 / 1832.46 | 752.79 / 685.46 | 2.69x | pass | pass |
+| session_throughput | MB/s | 1250.10 / 984.28 | 1988.35 / 986.81 | 1293.75 / 1058.77 | 1995.53 / 922.86 | 1.59x | pass | pass |
+| Max RSS | KiB | 9904 | 9688 | 9960 | 9640 | — | — | — |
 
 All eight workloads meet both the Step 1 (≥1.2×) and Step 2 (≥1.3×) targets,
-and max RSS is below ngtcp2.  The third-round shim work improved
-`initial_handshake` (1.24× → 1.37×) and `session_throughput` (1.22× → 1.38×)
-by moving the AES-GCM AAD/tail/finalization bookkeeping, combined tail GHASH
-and 8-byte-DCID header construction into single-call shim paths around
-OpenSSL's AES-NI/GHASH primitives.  See
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the before/after comparison,
-callgrind instruction evidence and bottleneck notes.
+max RSS is below ngtcp2, and the large-payload wall target (≥1.5×) is met on
+both `initial_handshake` (1.59×) and `session_throughput` (1.59×).  The
+fourth-round shim work improved those two workloads from 1.37×/1.38× to
+1.59×/1.59× by adding compile-time-AAD offset-0 fast entries, precomputing
+the AES-GCM tail keystream/EK0 in one OpenSSL AES-ECB call before the fused
+GCM call, using 16-byte/AVX2 tail stores, and adding a fast `parse_long`
+path.  Callgrind instruction ratios are 1.56× for both large-payload
+workloads.  See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the
+before/after comparison, callgrind instruction evidence and bottleneck
+notes.
 <!-- BENCH_TABLE_END -->
 
 `valk` could not be built from the provided reference tree (it contains only
@@ -268,7 +271,10 @@ Pre-1.0 and under active development.  The sans-IO handshake, stream/flow
 control, packet/frame layers, OpenSSL FFI bridge, RFC 9001 vectors and ngtcp2
 differential suites pass on Linux x86_64 with the pinned AnLang toolchain
 snapshot.  Step 1 performance targets (≥1.2× over ngtcp2 on every workload,
-see `docs/BENCHMARKS.md`) and Step 2 (≥1.3×) are met on all eight workloads.
+see `docs/BENCHMARKS.md`) and Step 2 (≥1.3×) are met on all eight workloads;
+the fourth-round large-payload targets are also met (`initial_handshake` and
+`session_throughput` 1.59× wall, 1.56× instructions over ngtcp2, RSS below
+ngtcp2).
 
 ## License
 

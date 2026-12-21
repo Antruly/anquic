@@ -71,3 +71,18 @@ Entries are generated from conventional commit subjects.
   instruction evidence and Step 1/Step 2 status: Step 1 (≥1.2× over ngtcp2)
   and Step 2 (≥1.3×) are met on all eight workloads (`initial_handshake`
   1.37×, `session_throughput` 1.38×, RSS below ngtcp2).
+- Fixed the CI ngtcp2 oracle build by configuring ngtcp2 with
+  `-DBUILD_TESTING=OFF` (avoiding its uninitialized munit submodule), migrated
+  the AnLang FFI binding to the current `.anlbind` / `.anlabi` names, routed
+  pointer-returning OpenSSL calls through integer-address shim wrappers with
+  explicit `unsafe`/`ptr.from_u64` boundaries, and installed the OpenSSL QUIC
+  TLS dispatch callbacks in the C bridge.
+- Fourth-round packet-protection optimization: added offset-0 4-byte-PN
+  compile-time-AAD fast entries (`seal_short8_fast`, `seal_long8_init_fast`,
+  `open_packet_short0`/`long0`), precomputed the GCM tail keystream and
+  deferred EK0 in one OpenSSL AES-ECB call before the fused GCM call,
+  vectorized tail/length-block stores with AVX2 tail XOR in native builds,
+  added a fast `parse_long` path using unchecked 64-bit string loads, and
+  reordered tail GHASH / HP-mask work for overlap.  `initial_handshake` and
+  `session_throughput` wall ratios reached 1.59×/1.59× (from 1.37×/1.38×)
+  with callgrind instruction ratios 1.56×/1.56×; RSS stays below ngtcp2.
