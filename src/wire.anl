@@ -485,7 +485,7 @@
     (effects io alloc)
     (let n (call max_u64 total_len (const u64 21)))
     (let h (call buf_new n))
-    (let p (call b_ptr_at h (const u64 0)))
+    (let p (unsafe (call b_ptr_at h (const u64 0))))
     (let r (unsafe (call.extern anquicossl rand_bytes p (cast wrap i32 n))))
     (let b0 (cast wrap u64 (call b_get_u8 h (const u64 0))))
     (let nf (bor (band b0 (const u64 63)) (const u64 64)))

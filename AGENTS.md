@@ -7,7 +7,7 @@ Guidance for AI agents working in this repository. Humans should read
 
 anquic is a sans-IO QUIC v1 (RFC 9000/9001/9002) protocol library written in
 AnLang. Its crypto and TLS 1.3 layer is delegated to OpenSSL 3.5 through the C
-FFI binding in `ffi/anquic_ossl.uvb` and `ffi/anquic_bridge.c`. The protocol
+FFI binding in `ffi/anquic_ossl.anlbind` and `ffi/anquic_bridge.c`. The protocol
 sources live in `src/{const,util,aead,wire,frame,stream,interval,conn,tls,state_off*}.anl`;
 tests, differential oracles and benchmarks live under `tests/`. The AnLang
 compiler and standard library are external toolchain inputs under

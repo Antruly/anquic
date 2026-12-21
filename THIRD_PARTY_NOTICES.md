@@ -14,8 +14,8 @@ The authoritative licence for any dependency is the one distributed with it.
 | OpenSSL | 3.5.9 (workspace `http3-refs/openssl35` build) | TLS 1.3 QUIC TLS API (`libssl`) and cryptography primitives (`libcrypto`) called through the FFI binding in `ffi/` | Apache License 2.0 |
 
 OpenSSL libraries are linked at build/run time and are not redistributed in
-this repository. The FFI declaration file `ffi/anquic_ossl.uvb`, ABI descriptor
-`ffi/x86_64-linux.uvabi`, marshaling helper `ffi/anquic_bridge.c` and crypto/
+this repository. The FFI declaration file `ffi/anquic_ossl.anlbind`, ABI descriptor
+`ffi/x86_64-linux.anlabi`, marshaling helper `ffi/anquic_bridge.c` and crypto/
 buffer shim `ffi/anquic_shim.c` are project code written for anquic against
 the public OpenSSL C API, OpenSSL's GCM context layout/`CRYPTO_gcm128_*`
 initialization, its GHASH callback and the x86_64 AES-NI assembly entry points

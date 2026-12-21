@@ -48,7 +48,7 @@
   congestion window growth, idle timeout, closing/draining, events.
 - **TLS 1.3 via OpenSSL** (`src/tls.anl`, `ffi/`): OpenSSL 3.5 QUIC TLS API
   (`SSL_set_quic_tls_cbs` etc.) bridged through
-  `ffi/anquic_ossl.uvb` + `ffi/anquic_bridge.c`; the hot packet-path crypto
+  `ffi/anquic_ossl.anlbind` + `ffi/anquic_bridge.c`; the hot packet-path crypto
   shim is in `ffi/anquic_shim.c`. CRYPTO frame data is fed to
   OpenSSL and TLS events are marshaled back into AnLang.
 - **Strict and verified.** RFC 9001 Appendix A vectors are checked byte for

@@ -1,4 +1,4 @@
-(uvb 1
+(anlbind 1
   (id anquicossl)
   (target "x86_64-unknown-linux-gnu")
   (c-abi sysv-amd64-v1)
@@ -8,13 +8,13 @@
     (fn buf_data
       (symbol "anquic_buf_data")
       (params (h c-int64))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn buf_ptr
       (symbol "anquic_buf_ptr")
       (params (h c-int64) (off c-int64))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn buf_len
@@ -98,7 +98,7 @@
     (fn alloc
       (symbol "anquic_alloc")
       (params (n c-uint64))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects alloc)
       (unwind none))
     (fn free
@@ -110,19 +110,13 @@
     (fn null_ptr
       (symbol "anquic_null")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn ptr_to_i64
       (symbol "anquic_ptr_to_i64")
       (params (p (ptr-const c-void)))
       (ret c-int64)
-      (effects pure)
-      (unwind none))
-    (fn i64_to_ptr
-      (symbol "anquic_i64_to_ptr")
-      (params (v c-int64))
-      (ret (ptr c-void))
       (effects pure)
       (unwind none))
     (fn write_u64
@@ -165,7 +159,7 @@
     (fn tls_new
       (symbol "anquic_tls_new")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects alloc)
       (unwind none))
     (fn tls_free
@@ -183,7 +177,7 @@
     (fn tls_get_ctx
       (symbol "anquic_tls_get_ctx")
       (params (b (ptr c-void)))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn tls_set_ssl
@@ -195,62 +189,14 @@
     (fn tls_get_ssl
       (symbol "anquic_tls_get_ssl")
       (params (b (ptr c-void)))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn tls_dispatch_ptr
       (symbol "anquic_tls_dispatch_ptr")
       (params (b (ptr c-void)))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
-      (unwind none))
-    (fn dispatch_set_send
-      (symbol "anquic_dispatch_set_send")
-      (params
-        (b (ptr c-void))
-        (fn (fnptr (params (ptr c-void) (ptr-const c-uchar) c-size (ptr c-size) (ptr c-void)) (ret c-int))))
-      (ret c-int32)
-      (effects alloc)
-      (unwind none))
-    (fn dispatch_set_recv
-      (symbol "anquic_dispatch_set_recv")
-      (params
-        (b (ptr c-void))
-        (fn (fnptr (params (ptr c-void) (ptr c-void) (ptr c-void) (ptr c-void)) (ret c-int))))
-      (ret c-int32)
-      (effects alloc)
-      (unwind none))
-    (fn dispatch_set_release
-      (symbol "anquic_dispatch_set_release")
-      (params
-        (b (ptr c-void))
-        (fn (fnptr (params (ptr c-void) c-size (ptr c-void)) (ret c-int))))
-      (ret c-int32)
-      (effects alloc)
-      (unwind none))
-    (fn dispatch_set_secret
-      (symbol "anquic_dispatch_set_secret")
-      (params
-        (b (ptr c-void))
-        (fn (fnptr (params (ptr c-void) c-uint32 c-int (ptr-const c-uchar) c-size (ptr c-void)) (ret c-int))))
-      (ret c-int32)
-      (effects alloc)
-      (unwind none))
-    (fn dispatch_set_tp
-      (symbol "anquic_dispatch_set_tp")
-      (params
-        (b (ptr c-void))
-        (fn (fnptr (params (ptr c-void) (ptr-const c-uchar) c-size (ptr c-void)) (ret c-int))))
-      (ret c-int32)
-      (effects alloc)
-      (unwind none))
-    (fn dispatch_set_alert
-      (symbol "anquic_dispatch_set_alert")
-      (params
-        (b (ptr c-void))
-        (fn (fnptr (params (ptr c-void) c-uchar (ptr c-void)) (ret c-int))))
-      (ret c-int32)
-      (effects alloc)
       (unwind none))
     (fn tls_set_rx
       (symbol "anquic_tls_set_rx")
@@ -464,21 +410,21 @@
       (unwind none))
 
     (fn tls_client_method
-      (symbol "TLS_client_method")
+      (symbol "anquic_tls_client_method")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn tls_server_method
-      (symbol "TLS_server_method")
+      (symbol "anquic_tls_server_method")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn ssl_ctx_new
-      (symbol "SSL_CTX_new")
+      (symbol "anquic_ssl_ctx_new")
       (params (meth (ptr-const c-void)))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects alloc)
       (unwind none))
     (fn ssl_ctx_free
@@ -488,9 +434,9 @@
       (effects alloc)
       (unwind none))
     (fn ssl_new
-      (symbol "SSL_new")
+      (symbol "anquic_ssl_new")
       (params (ctx (ptr c-void)))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects alloc)
       (unwind none))
     (fn ssl_free
@@ -614,9 +560,9 @@
       (effects io alloc)
       (unwind none))
     (fn ssl_get_current_cipher
-      (symbol "SSL_get_current_cipher")
+      (symbol "anquic_ssl_get_current_cipher")
       (params (ssl (ptr-const c-void)))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn ssl_cipher_get_id
@@ -633,19 +579,19 @@
       (unwind none))
 
     (fn evp_sha256
-      (symbol "EVP_sha256")
+      (symbol "anquic_evp_sha256")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn evp_sha384
-      (symbol "EVP_sha384")
+      (symbol "anquic_evp_sha384")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn hmac
-      (symbol "HMAC")
+      (symbol "anquic_hmac")
       (params
         (evp_md (ptr-const c-void))
         (key (ptr-const c-void))
@@ -654,49 +600,49 @@
         (n c-size)
         (md (ptr c-uchar))
         (md_len (ptr c-uint)))
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects alloc)
       (unwind none))
     (fn evp_aes_128_gcm
-      (symbol "EVP_aes_128_gcm")
+      (symbol "anquic_evp_aes_128_gcm")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn evp_aes_256_gcm
-      (symbol "EVP_aes_256_gcm")
+      (symbol "anquic_evp_aes_256_gcm")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn evp_chacha20_poly1305
-      (symbol "EVP_chacha20_poly1305")
+      (symbol "anquic_evp_chacha20_poly1305")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn evp_aes_128_ecb
-      (symbol "EVP_aes_128_ecb")
+      (symbol "anquic_evp_aes_128_ecb")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn evp_aes_256_ecb
-      (symbol "EVP_aes_256_ecb")
+      (symbol "anquic_evp_aes_256_ecb")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn evp_chacha20
-      (symbol "EVP_chacha20")
+      (symbol "anquic_evp_chacha20")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects pure)
       (unwind none))
     (fn evp_cipher_ctx_new
-      (symbol "EVP_CIPHER_CTX_new")
+      (symbol "anquic_evp_cipher_ctx_new")
       (params)
-      (ret (ptr c-void))
+      (ret c-int64)
       (effects alloc)
       (unwind none))
     (fn evp_cipher_ctx_free

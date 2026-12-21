@@ -9,12 +9,12 @@ export ANLANG_INCLUDE_PATH
 CLANG ?= clang
 CC = $(CLANG)
 BUILD := build
-ABI := ffi/x86_64-linux.uvabi
-UVB := ffi/anquic_ossl.uvb
+ABI := ffi/x86_64-linux.anlabi
+BINDING := ffi/anquic_ossl.anlbind
 BRIDGE := ffi/anquic_bridge.c
 SHIM := ffi/anquic_shim.c
 SRCS := $(wildcard src/*.anl)
-FFI_DEPS := $(BRIDGE) $(SHIM) $(UVB) $(ABI)
+FFI_DEPS := $(BRIDGE) $(SHIM) $(BINDING) $(ABI)
 
 NATIVE_FLAGS := -O3 -march=native
 BASELINE_FLAGS := -O3
@@ -36,7 +36,7 @@ prepare:
 	@mkdir -p $(BUILD)
 
 define build_anl
-	$(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) $(1) $(2).ll
+	$(ANLANGC) ffi-emit-llvm $(ABI) $(BINDING) $(1) $(2).ll
 	$(CLANG) $(3) $(2).ll $(BRIDGE) $(SHIM) $(OSSL_INC) $(ANL_OSSL_LIBS) -o $(2)
 endef
 
@@ -47,11 +47,11 @@ check: $(SRCS) $(TEST_ANL)
 	@mkdir -p $(BUILD)
 	@for f in src/*.anl $(TEST_ANL); do \
 	  echo "check $$f"; \
-	  $(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) "$$f" "$(BUILD)/check.ll" || exit 1; \
+	  $(ANLANGC) ffi-emit-llvm $(ABI) $(BINDING) "$$f" "$(BUILD)/check.ll" || exit 1; \
 	done
 	@if [ -f $(BENCH_ANL) ]; then \
 	  echo "check $(BENCH_ANL)"; \
-	  $(ANLANGC) ffi-emit-llvm $(ABI) $(UVB) $(BENCH_ANL) "$(BUILD)/check.ll" || exit 1; \
+	  $(ANLANGC) ffi-emit-llvm $(ABI) $(BINDING) $(BENCH_ANL) "$(BUILD)/check.ll" || exit 1; \
 	fi
 	@rm -f $(BUILD)/check.ll
 
@@ -112,7 +112,7 @@ $(BUILD)/bench_anquic: tests/bench/bench_anquic.anl $(SRCS) $(FFI_DEPS) | prepar
 	$(call build_anl,tests/bench/bench_anquic.anl,$@,$(NATIVE_FLAGS))
 
 $(BUILD)/bench_anquic_baseline: tests/bench/bench_anquic.anl $(SRCS) $(FFI_DEPS) | prepare
-	$(ANLANGC) --cpu baseline ffi-emit-llvm $(ABI) $(UVB) tests/bench/bench_anquic.anl $(BUILD)/bench_anquic_baseline.ll
+	$(ANLANGC) --cpu baseline ffi-emit-llvm $(ABI) $(BINDING) tests/bench/bench_anquic.anl $(BUILD)/bench_anquic_baseline.ll
 	$(CLANG) $(BASELINE_FLAGS) $(BUILD)/bench_anquic_baseline.ll $(BRIDGE) $(SHIM) $(OSSL_INC) $(ANL_OSSL_LIBS) -o $@
 
 $(BUILD)/bench_ngtcp2: tests/bench/bench_ngtcp2.c | prepare

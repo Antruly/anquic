@@ -85,9 +85,9 @@ jobs:
         run: |
           if git clone --depth 1 https://github.com/ngtcp2/ngtcp2.git ngtcp2-src; then
             cmake -S ngtcp2-src -B ngtcp2-src/build-ng -G Ninja \
-              -DENABLE_LIB_ONLY=ON \
-              -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/openssl35" || exit 0
-            cmake --build ngtcp2-src/build-ng -j2 || exit 0
+              -DENABLE_LIB_ONLY=ON -DBUILD_TESTING=OFF \
+              -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/openssl35"
+            cmake --build ngtcp2-src/build-ng -j2
           else
             echo "ngtcp2: skipped (clone unavailable)"
           fi

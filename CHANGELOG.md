@@ -16,7 +16,7 @@ Entries are generated from conventional commit subjects.
   RFC 9001 key schedule and key update.
 - Full frame parser/serializer and encryption-level validation for all RFC 9000
   frame types, with RFC 9000 transport error code classification.
-- OpenSSL 3.5 QUIC TLS FFI bridge (`ffi/anquic_ossl.uvb`,
+- OpenSSL 3.5 QUIC TLS FFI bridge (`ffi/anquic_ossl.anlbind`,
   `ffi/anquic_bridge.c`, `src/tls.anl`) for client/server handshakes, CRYPTO
   frame transport, transport parameters and traffic-secret installation.
 - Connection state machine: transport parameters, stream state and out-of-order
@@ -43,7 +43,7 @@ Entries are generated from conventional commit subjects.
 ### Changed
 
 - Added project-owned crypto/buffer shim `ffi/anquic_shim.c` (bound through
-  `ffi/anquic_ossl.uvb`) that batches per-packet header protection, packet
+  `ffi/anquic_ossl.anlbind`) that batches per-packet header protection, packet
   number recovery and AEAD operations into single FFI calls, uses direct
   OpenSSL `CRYPTO_gcm128_*` and x86_64 AES-NI assembly paths with runtime
   feature detection and EVP fallback, and implements HKDF/HMAC directly on

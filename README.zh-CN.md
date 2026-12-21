@@ -42,7 +42,7 @@
   流控、ACK 生成/处理、RFC 9002 丢包检测/PTO、拥塞窗口、空闲超时、
   closing/draining、事件队列。
 - **OpenSSL TLS 1.3**（`src/tls.anl`、`ffi/`）：使用 OpenSSL 3.5 的 QUIC
-  TLS API（`SSL_set_quic_tls_cbs` 等），通过 `ffi/anquic_ossl.uvb` 与
+  TLS API（`SSL_set_quic_tls_cbs` 等），通过 `ffi/anquic_ossl.anlbind` 与
   `ffi/anquic_bridge.c` 桥接；CRYPTO 帧数据喂给 OpenSSL，TLS 事件回传
   AnLang。
 - **严格且有验证**：RFC 9001 Appendix A 向量逐字节断言；帧/传输参数/包头/

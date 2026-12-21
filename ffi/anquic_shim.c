@@ -41,6 +41,7 @@
 #include <openssl/aes.h>
 #include <openssl/modes.h>
 #include <openssl/crypto.h>
+#include <openssl/ssl.h>
 
 /*
  * OpenSSL's x86_64 AES-NI assembly entry points (present in libcrypto.a in
@@ -1513,4 +1514,57 @@ int32_t anquic_hmac_out(int32_t md384, int64_t key_h, int64_t key_off_i,
     return 0;
   if (olen) memcpy(oh->data + ooff, digest, (size_t)olen);
   return 1;
+}
+
+/* ---- integer-address wrappers for OpenSSL functions returning pointers ---
+ * AnLang's current FFI type surface rejects pointer return types in .anl
+ * expressions, so these thin wrappers return the pointer value as int64_t
+ * and AnLang reconstructs a typed raw pointer with ptr.from_u64. */
+int64_t anquic_evp_sha256(void) {
+  return (int64_t)(uintptr_t)EVP_sha256();
+}
+int64_t anquic_evp_sha384(void) {
+  return (int64_t)(uintptr_t)EVP_sha384();
+}
+int64_t anquic_evp_aes_128_gcm(void) {
+  return (int64_t)(uintptr_t)EVP_aes_128_gcm();
+}
+int64_t anquic_evp_aes_256_gcm(void) {
+  return (int64_t)(uintptr_t)EVP_aes_256_gcm();
+}
+int64_t anquic_evp_chacha20_poly1305(void) {
+  return (int64_t)(uintptr_t)EVP_chacha20_poly1305();
+}
+int64_t anquic_evp_aes_128_ecb(void) {
+  return (int64_t)(uintptr_t)EVP_aes_128_ecb();
+}
+int64_t anquic_evp_aes_256_ecb(void) {
+  return (int64_t)(uintptr_t)EVP_aes_256_ecb();
+}
+int64_t anquic_evp_chacha20(void) {
+  return (int64_t)(uintptr_t)EVP_chacha20();
+}
+int64_t anquic_evp_cipher_ctx_new(void) {
+  return (int64_t)(uintptr_t)EVP_CIPHER_CTX_new();
+}
+int64_t anquic_tls_client_method(void) {
+  return (int64_t)(uintptr_t)TLS_client_method();
+}
+int64_t anquic_tls_server_method(void) {
+  return (int64_t)(uintptr_t)TLS_server_method();
+}
+int64_t anquic_ssl_ctx_new(const void *meth) {
+  return (int64_t)(uintptr_t)SSL_CTX_new((const SSL_METHOD *)meth);
+}
+int64_t anquic_ssl_new(void *ctx) {
+  return (int64_t)(uintptr_t)SSL_new((SSL_CTX *)ctx);
+}
+int64_t anquic_ssl_get_current_cipher(const void *ssl) {
+  return (int64_t)(uintptr_t)SSL_get_current_cipher((const SSL *)ssl);
+}
+int64_t anquic_hmac(const void *evp_md, const void *key, int key_len,
+                    const unsigned char *d, size_t n, unsigned char *md,
+                    unsigned int *md_len) {
+  return (int64_t)(uintptr_t)HMAC((const EVP_MD *)evp_md,
+                                   (const void *)key, key_len, d, n, md, md_len);
 }
