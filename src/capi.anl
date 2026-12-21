@@ -21,7 +21,8 @@
           cipher_update_inplace cipher_hp_mask cipher_hp_protect cipher_hp_unprotect
           hkdf_extract hkdf_expand_label))
   (import "conn.anl"
-    (only conn_new config_client config_client_verify config_server
+    (only conn_new config_client config_client_verify config_server config_server_alpn
+          conn_set_server_alpn conn_alpn_into
           conn_recv conn_send conn_expiry conn_handshake_complete
           conn_handshake_confirmed conn_is_closed conn_is_closing conn_error_code
           conn_event_pop conn_local_cid conn_peer_cid stream_write stream_read
@@ -1684,13 +1685,13 @@
       (do))
     (return (call capi_conn_wrap inner)))
 
-  (fn anq_conn_new_server
+  (fn capi_server_new
     (params (now u64)
             (cert_file u64) (cert_len u64)
-            (key_file u64) (key_len u64))
+            (key_file u64) (key_len u64)
+            (alpn u64) (alpn_len u64))
     (ret i64)
     (effects io alloc)
-    (export c)
     (if (or (eq cert_file (const u64 0))
             (or (eq cert_len (const u64 0)) (eq key_file (const u64 0))))
       (do (return (const i64 0)))
@@ -1698,17 +1699,76 @@
     (if (eq key_len (const u64 0))
       (do (return (const i64 0)))
       (do))
+    (if (or (gt alpn_len (const u64 255))
+            (and (gt alpn_len (const u64 0)) (eq alpn (const u64 0))))
+      (do (return (const i64 0)))
+      (do))
     (let ch (call capi_in_bytes cert_file cert_len))
     (let kh (call capi_in_bytes key_file key_len))
     (let cs (call capi_view ch cert_len))
     (let ks (call capi_view kh key_len))
-    (let inner (call conn_new (call config_server cs ks) now))
+    (let inner (const i64 0))
+    (if (gt alpn_len (const u64 0))
+      (do
+        (let ah (call capi_in_bytes alpn alpn_len))
+        (let als (call capi_view ah alpn_len))
+        (set inner (call conn_new (call config_server_alpn cs ks als) now))
+        (bytes.free ah))
+      (do
+        (set inner (call conn_new (call config_server cs ks) now))))
     (bytes.free ch)
     (bytes.free kh)
     (if (eq inner (const i64 0))
       (do (return (const i64 0)))
       (do))
     (return (call capi_conn_wrap inner)))
+
+  (fn anq_conn_new_server
+    (params (now u64)
+            (cert_file u64) (cert_len u64)
+            (key_file u64) (key_len u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (return (call capi_server_new now cert_file cert_len key_file key_len (const u64 0) (const u64 0))))
+
+  (fn anq_conn_new_server_alpn
+    (params (now u64)
+            (cert_file u64) (cert_len u64)
+            (key_file u64) (key_len u64)
+            (alpn u64) (alpn_len u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (return (call capi_server_new now cert_file cert_len key_file key_len alpn alpn_len)))
+
+  (fn anq_conn_set_server_alpn
+    (params (h i64) (alpn u64) (alpn_len u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid h))
+      (do (return (const i32 -7)))
+      (do))
+    (if (or (gt alpn_len (const u64 255))
+            (and (gt alpn_len (const u64 0)) (eq alpn (const u64 0))))
+      (do (return (const i32 -1)))
+      (do))
+    (let inner (call capi_conn_inner h))
+    (if (eq alpn_len (const u64 0))
+      (do
+        (if (call conn_set_server_alpn inner "")
+          (do (return (const i32 0)))
+          (do (return (const i32 -1)))))
+      (do))
+    (let ah (call capi_in_bytes alpn alpn_len))
+    (let als (call capi_view ah alpn_len))
+    (let ok (call conn_set_server_alpn inner als))
+    (bytes.free ah)
+    (if ok
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
 
   (fn anq_conn_free
     (params (h i64))
@@ -2051,6 +2111,20 @@
       (do))
     (let th (call buf_out (const u64 64)))
     (let n (call conn_peer_cid_into (call capi_conn_inner h) th))
+    (let r (call capi_conn_emit_into th n out cap))
+    (bytes.free th)
+    (return r))
+
+  (fn anq_conn_alpn
+    (params (h i64) (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid h))
+      (do (return (const i64 -7)))
+      (do))
+    (let th (call buf_out (const u64 256)))
+    (let n (call conn_alpn_into (call capi_conn_inner h) th))
     (let r (call capi_conn_emit_into th n out cap))
     (bytes.free th)
     (return r))

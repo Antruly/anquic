@@ -62,6 +62,10 @@ int main(void) {
   CHECK(memcmp(pbuf, "abcdef", 6) == 0);
   anq_frame_free(f);
 
+  CHECK(anq_conn_alpn(0, NULL, 0) == ANQ_ERR_INVALID_HANDLE);
+  CHECK(anq_conn_set_server_alpn(0, (const uint8_t *)"h3", 2) == ANQ_ERR_INVALID_HANDLE);
+  CHECK(anq_conn_new_server_alpn(0, NULL, 0, NULL, 0, NULL, 0) == 0);
+
   puts("C11 CAPI SMOKE PASSED");
   return 0;
 }

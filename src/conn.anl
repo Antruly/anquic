@@ -44,7 +44,7 @@
     (only tls_setup_client tls_setup_server tls_free_bridge tls_bind_rx tls_rx_consumed
           tls_drive tls_ev_count tls_ev_kind tls_ev_level tls_ev_dir tls_ev_code tls_ev_len
           tls_ev_copy tls_ev_clear tls_cipher_id tls_is_finished tls_verify_result
-          tls_drive_res))
+          tls_alpn_selected_into tls_drive_res))
   (import "interval.anl" (only iv_add iv_contig iv_new iv_res))
   (import "stream.anl"
     (only recv_res stream_slots_new stream_find stream_alloc stream_append_send
@@ -99,6 +99,15 @@
     (effects)
     (return (make conn_config (field role (const u64 1)) (field verify (const bool false))
       (field alpn "") (field sni "") (field ca_file "")
+      (field cert_file cert_file) (field key_file key_file)
+      (field scid "") (field dcid "") (field token ""))))
+
+  (fn config_server_alpn
+    (params (cert_file string) (key_file string) (alpn string))
+    (ret conn_config)
+    (effects)
+    (return (make conn_config (field role (const u64 1)) (field verify (const bool false))
+      (field alpn alpn) (field sni "") (field ca_file "")
       (field cert_file cert_file) (field key_file key_file)
       (field scid "") (field dcid "") (field token ""))))
 
@@ -1680,6 +1689,44 @@
     (let n (bytes.len bh))
     (return (call b_slice_to_string bh (const u64 0) n)))
 
+  ;; Configure (or clear with "") the server ALPN protocol before the server
+  ;; has processed any Initial packet / started its TLS handshake.
+  (fn conn_set_server_alpn
+    (params (h i64) (alpn string))
+    (ret bool)
+    (effects io alloc)
+    (if (eq h (const i64 0))
+      (do (return (const bool false)))
+      (do))
+    (if (ne (call conn_role h) (const u64 1))
+      (do (return (const bool false)))
+      (do))
+    (if (ne (call b_get_u64 h (const u64 152)) (const u64 0))
+      (do (return (const bool false)))
+      (do))
+    (if (gt (str.len alpn) (const u64 255))
+      (do (return (const bool false)))
+      (do))
+    (let old (call b_get_i64 h (const u64 1736)))
+    (let bh (call buf_from_string alpn))
+    (let w (call b_set_i64 h (const u64 1736) bh))
+    (if (ne old (const i64 0)) (do (bytes.free old)) (do))
+    (return (const bool true)))
+
+  ;; Selected ALPN protocol into out_h; 0 until a protocol is negotiated.
+  (fn conn_alpn_into
+    (params (h i64) (out_h i64))
+    (ret u64)
+    (effects io alloc)
+    (let tr (bytes.truncate out_h (const u64 0)))
+    (if (eq h (const i64 0)) (do (return (const u64 0))) (do))
+    (let bi (call b_get_i64 h (const u64 112)))
+    (if (eq bi (const i64 0)) (do (return (const u64 0))) (do))
+    (let n (call tls_alpn_selected_into bi out_h))
+    (if (gt n (const u64 0))
+      (do (let sl (call b_set_len out_h n)) (return n))
+      (do (return (const u64 0)))))
+
   (fn conn_server_init
     (params (h i64) (odcid string) (pcid string) (now u64))
     (ret u64)
@@ -1711,7 +1758,11 @@
     (let keyf (if (ne key_bh (const i64 0))
       (call b_as_string key_bh (const u64 0) (bytes.len key_bh))
       ""))
-    (let bi (call tls_setup_server certf keyf "" tp tplen))
+    (let alpn_bh (call b_get_i64 h (const u64 1736)))
+    (let alpns (if (ne alpn_bh (const i64 0))
+      (call b_as_string alpn_bh (const u64 0) (bytes.len alpn_bh))
+      ""))
+    (let bi (call tls_setup_server certf keyf alpns tp tplen))
     (if (eq bi (const i64 0))
       (do (return (call err_internal)))
       (do))

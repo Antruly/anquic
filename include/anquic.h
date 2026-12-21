@@ -426,9 +426,31 @@ anq_conn anq_conn_new_client(uint64_t now_ns,
                              const uint8_t *sni, uint64_t sni_len,
                              const uint8_t *ca_file, uint64_t ca_file_len,
                              int verify);
+/* Legacy server constructor: no server ALPN list is configured, so the
+ * handshake accepts a client offer without selecting a protocol (the old
+ * behavior).  Use anq_conn_new_server_alpn(..., "h3", 2) to enable server
+ * ALPN selection. */
 anq_conn anq_conn_new_server(uint64_t now_ns,
                              const uint8_t *cert_file, uint64_t cert_len,
                              const uint8_t *key_file, uint64_t key_len);
+
+/* Server constructor with a single ALPN protocol name (same convention as
+ * anq_conn_new_client's alpn argument, at most 255 bytes).  OpenSSL selects
+ * the protocol from the client's offer; if none matches, the handshake is
+ * rejected with a no_application_protocol alert.  alpn_len == 0 behaves like
+ * anq_conn_new_server. */
+anq_conn anq_conn_new_server_alpn(uint64_t now_ns,
+                                  const uint8_t *cert_file, uint64_t cert_len,
+                                  const uint8_t *key_file, uint64_t key_len,
+                                  const uint8_t *alpn, uint64_t alpn_len);
+
+/* Set/replace the server ALPN protocol name before the server processes its
+ * first Initial packet (before its TLS handshake starts).  alpn_len == 0
+ * clears the server ALPN list (legacy behavior).  Returns 0 on success and a
+ * negative ANQ_ERR_* value for invalid handles/args, a client connection, or
+ * after the server handshake has started. */
+int32_t anq_conn_set_server_alpn(anq_conn c, const uint8_t *alpn,
+                                 uint64_t alpn_len);
 void anq_conn_free(anq_conn c);
 
 /* Feed one complete UDP datagram (bytes *), returns 0 or a positive QUIC
@@ -473,6 +495,13 @@ int64_t anq_conn_event_data(anq_conn c, uint8_t *out, uint64_t cap);
  * query returning the byte length (0 if not available). */
 int64_t anq_conn_local_cid(anq_conn c, uint8_t *out, uint64_t cap);
 int64_t anq_conn_peer_cid(anq_conn c, uint8_t *out, uint64_t cap);
+
+/* TLS-negotiated ALPN protocol (client or server).  Copies the selected
+ * protocol into out[0..cap) and returns its length; returns 0 when no
+ * protocol has been negotiated yet (or legacy server with no ALPN list),
+ * ANQ_ERR_BUFFER_TOO_SMALL if cap is too small, ANQ_ERR_INVALID_HANDLE for an
+ * invalid handle.  out == NULL performs a size query. */
+int64_t anq_conn_alpn(anq_conn c, uint8_t *out, uint64_t cap);
 int64_t anq_conn_tx_traffic_secret(anq_conn c, uint64_t level,
                                    uint8_t *out, uint64_t cap);
 int64_t anq_conn_rx_traffic_secret(anq_conn c, uint64_t level,

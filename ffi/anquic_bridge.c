@@ -18,6 +18,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <openssl/ssl.h>
+
 /* Layout of AnLang's `bytes` handle header (emitted by the compiler). */
 typedef struct AnqBytesHdr {
   uint8_t *data;
@@ -217,7 +219,52 @@ typedef struct AnqTlsBridge {
   AnqTlsEvent *events;
   size_t ev_count;
   size_t ev_cap;
+  uint8_t *alpn_list;
+  size_t alpn_len;
 } AnqTlsBridge;
+
+/* Server-side ALPN selection is delegated to OpenSSL's
+ * SSL_select_next_proto(); this callback only bridges the configured
+ * server protocol list into the OpenSSL QUIC handshake.  A client offer with
+ * no overlap is rejected with a fatal no_application_protocol alert. */
+static int anquic_alpn_select_cb(SSL *ssl, const unsigned char **out,
+                                 unsigned char *outlen,
+                                 const unsigned char *in, unsigned int inlen,
+                                 void *arg) {
+  (void)ssl;
+  AnqTlsBridge *b = (AnqTlsBridge *)arg;
+  if (!b || !b->alpn_list || b->alpn_len == 0) {
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
+  unsigned char *sel = NULL;
+  unsigned char sel_len = 0;
+  int r = SSL_select_next_proto(&sel, &sel_len, b->alpn_list,
+                                 (unsigned int)b->alpn_len, in, inlen);
+  if (r != OPENSSL_NPN_NEGOTIATED || sel == NULL || sel_len == 0) {
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
+  *out = sel;
+  *outlen = sel_len;
+  return SSL_TLSEXT_ERR_OK;
+}
+
+/* A configured server requires the client to offer ALPN at all; OpenSSL's
+ * alpn_select callback is not invoked when the ClientHello lacks the
+ * extension, so reject that case here with no_application_protocol. */
+static int anquic_client_hello_cb(SSL *ssl, int *al, void *arg) {
+  AnqTlsBridge *b = (AnqTlsBridge *)arg;
+  if (!b || b->alpn_len == 0) return SSL_CLIENT_HELLO_SUCCESS;
+  const unsigned char *ext = NULL;
+  size_t extlen = 0;
+  if (SSL_client_hello_get0_ext(
+          ssl, TLSEXT_TYPE_application_layer_protocol_negotiation,
+          &ext, &extlen) != 1 ||
+      !ext || extlen < 2) {
+    if (al) *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+    return SSL_CLIENT_HELLO_ERROR;
+  }
+  return SSL_CLIENT_HELLO_SUCCESS;
+}
 
 static int anquic_ev_push(AnqTlsBridge *b, int32_t kind, int32_t level,
                           int32_t dir, int32_t code, const void *data,
@@ -275,7 +322,45 @@ void anquic_tls_free(void *vp) {
   if (!b) return;
   for (size_t i = 0; i < b->ev_count; ++i) free(b->events[i].data);
   free(b->events);
+  free(b->alpn_list);
   free(b);
+}
+
+int32_t anquic_tls_set_alpn_list(void *vp, void *ctx, const uint8_t *protos,
+                                 int64_t len) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !ctx || !protos || len <= 0 || len > 65535) return 0;
+  uint8_t *copy = (uint8_t *)malloc((size_t)len);
+  if (!copy) return 0;
+  memcpy(copy, protos, (size_t)len);
+  free(b->alpn_list);
+  b->alpn_list = copy;
+  b->alpn_len = (size_t)len;
+  SSL_CTX_set_alpn_select_cb((SSL_CTX *)ctx, anquic_alpn_select_cb, b);
+  SSL_CTX_set_client_hello_cb((SSL_CTX *)ctx, anquic_client_hello_cb, b);
+  return 1;
+}
+
+int64_t anquic_tls_alpn_len(const void *vp) {
+  const AnqTlsBridge *b = (const AnqTlsBridge *)vp;
+  if (!b || !b->ssl) return 0;
+  const unsigned char *p = NULL;
+  unsigned int len = 0;
+  SSL_get0_alpn_selected((const SSL *)b->ssl, &p, &len);
+  if (!p || len == 0) return 0;
+  return (int64_t)len;
+}
+
+int64_t anquic_tls_alpn_copy(void *vp, uint8_t *dst, int64_t cap) {
+  AnqTlsBridge *b = (AnqTlsBridge *)vp;
+  if (!b || !b->ssl) return 0;
+  const unsigned char *p = NULL;
+  unsigned int len = 0;
+  SSL_get0_alpn_selected((SSL *)b->ssl, &p, &len);
+  if (!p || len == 0) return 0;
+  if (!dst || cap < 0 || (uint64_t)cap < (uint64_t)len) return -1;
+  memcpy(dst, p, len);
+  return (int64_t)len;
 }
 
 void anquic_tls_set_ctx(void *vp, void *ctx) {

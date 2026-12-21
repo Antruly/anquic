@@ -185,11 +185,12 @@ fields; `frame_put_*` serialize frames into a `bytes` buffer.
 
 `make lib` builds `build/libanquic.so` with the public header
 [`include/anquic.h`](include/anquic.h) for C/C++ consumers (for example a
-libuvcpp/HttpArena QUIC/H3 layer). It exports 92 `anq_*` functions covering
+libuvcpp/HttpArena QUIC/H3 layer). It exports 95 `anq_*` functions covering
 varint/header/Version Negotiation/Retry encode-decode, frame parse/build and
 ACK ranges, packet protection/header protection/HKDF (persistent OpenSSL
 cipher contexts), and a sans-IO connection/TLS handle (datagram feed/poll,
-timers, streams, events, CIDs and traffic secrets):
+timers, streams, events, CIDs, traffic secrets and server ALPN
+configuration/negotiated-ALPN query):
 
 ```c
 #include "anquic.h"
@@ -229,10 +230,10 @@ citations in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).
   stream data under 1/7/13/64/1200-byte datagram framing splits.
 - `tests/fuzz_test.anl` — 2500 adversarial random/mutated datagrams plus an
   80-round adversarial handshake sequence.
-- `tests/capi_smoke.py` + `tests/capi_smoke.c` — **519** C ABI assertions
+- `tests/capi_smoke.py` + `tests/capi_smoke.c` — **531** C ABI assertions
   through `build/libanquic.so` (varint/header/frame/RFC 9001 A.1–A.5 + three
-  cipher suites/HP/packets/session, buffer-too-small/size-query and invalid
-  handles), replaying **440** frame, **500** header and **132** session_diff
+  cipher suites/HP/packets/session, server ALPN match/mismatch/legacy and
+  negotiated-ALPN query, buffer-too-small/size-query and invalid handles), replaying **440** frame, **500** header and **132** session_diff
   1-RTT frame payload cases against `build/oracle_tool` with matching fields;
   plus a C11 header smoke.
 - `tests/diff_test.py` — **440** frame, **314** transport-parameter, and

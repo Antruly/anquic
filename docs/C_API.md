@@ -3,7 +3,7 @@
 `make lib` builds a self-contained C ABI shared library and public header for
 C/C++ consumers (for example a libuvcpp/HttpArena QUIC/H3 transport layer):
 
-- `include/anquic.h` — public header (types, error codes, 92 exported `anq_*`
+- `include/anquic.h` — public header (types, error codes, 95 exported `anq_*`
   functions, stable layout of the `uint64_t`-field result structs).
 - `build/libanquic.so` — AnLang protocol sources (`src/*.anl`, including
   `src/capi.anl`) plus `ffi/anquic_bridge.c`, `ffi/anquic_shim.c` and the
@@ -127,7 +127,7 @@ Ownership rules:
   `anq_conn_free`. `anq_conn_stream_read` consumes at most `cap` bytes and
   returns the number copied.
 
-## Exported surface (92 symbols)
+## Exported surface (95 symbols)
 
 - **Version / varint / header / packet number**: `anq_abi_version`,
   `anq_varint_encode`, `anq_varint_decode`, `anq_header_parse`,
@@ -157,15 +157,64 @@ Ownership rules:
   `anq_hp_protect`, `anq_hp_unprotect`, `anq_packet_seal_short`,
   `anq_packet_seal_long`, `anq_packet_open`.
 - **Connection / TLS session**: `anq_conn_new_client`,
-  `anq_conn_new_server`, `anq_conn_free`, `anq_conn_recv`, `anq_conn_send`,
-  `anq_conn_expiry`, `anq_conn_handshake_complete`,
-  `anq_conn_handshake_confirmed`, `anq_conn_is_closed`,
-  `anq_conn_is_closing`, `anq_conn_error_code`, `anq_conn_close`,
-  `anq_conn_close_app`, `anq_conn_tx_key_update`,
+  `anq_conn_new_server`, `anq_conn_new_server_alpn`,
+  `anq_conn_set_server_alpn`, `anq_conn_alpn`, `anq_conn_free`,
+  `anq_conn_recv`, `anq_conn_send`, `anq_conn_expiry`,
+  `anq_conn_handshake_complete`, `anq_conn_handshake_confirmed`,
+  `anq_conn_is_closed`, `anq_conn_is_closing`, `anq_conn_error_code`,
+  `anq_conn_close`, `anq_conn_close_app`, `anq_conn_tx_key_update`,
   `anq_conn_stream_write`, `anq_conn_stream_read`, `anq_conn_stream_fin`,
   `anq_conn_event_pop`, `anq_conn_event_data`, `anq_conn_local_cid`,
   `anq_conn_peer_cid`, `anq_conn_tx_traffic_secret`,
   `anq_conn_rx_traffic_secret`.
+
+### Server ALPN configuration and negotiated ALPN query
+
+- `anq_conn_new_server_alpn(now_ns, cert_file, cert_len, key_file, key_len,
+  alpn, alpn_len)` creates a server connection with one ALPN protocol name.
+  The `alpn` argument uses the same convention as `anq_conn_new_client`: a
+  single protocol name of at most 255 bytes (for HTTP/3 pass `"h3"`, length 2),
+  not a wire-encoded or comma-separated list. The server callback matches the
+  client's offered ALPN list using OpenSSL `SSL_CTX_set_alpn_select_cb` +
+  `SSL_select_next_proto` (the client offers its protocol via
+  `SSL_set_alpn_protos`, already wired through `anq_conn_new_client`).
+- No overlap between the client's ALPN offer and the server's configured
+  protocol is a fatal error: the callback returns
+  `SSL_TLSEXT_ERR_ALERT_FATAL`, so OpenSSL rejects the handshake with TLS alert
+  `no_application_protocol` (120, RFC 7301 §3.2), surfaced by the connection
+  as QUIC `CRYPTO_ERROR` `0x100 + 120 = 0x178` (376); `anq_conn_handshake_complete`
+  stays 0 on both sides and `anq_conn_error_code`/`anq_conn_recv` report 376.
+  A configured server also rejects a ClientHello that omits the ALPN extension
+  entirely (an empty client ALPN argument) with the same
+  `no_application_protocol` alert/`0x178` error, via an OpenSSL ClientHello
+  callback.  The server never silently accepts a mismatched or missing ALPN
+  offer once configured.
+- `anq_conn_set_server_alpn(c, alpn, alpn_len)` sets or replaces the protocol
+  before the server processes its first Initial packet (server TLS setup is
+  lazy, so before any `anq_conn_recv` datagram). It returns 0 on success,
+  `ANQ_ERR_INVALID_HANDLE` (-7) for an invalid handle, and
+  `ANQ_ERR_INVALID_ARG` (-1) for a client connection, for `alpn_len > 255`, for
+  `alpn == NULL` with non-zero length, or once the server handshake has
+  started. `alpn_len == 0` clears the server ALPN configuration before the
+  handshake.
+- `anq_conn_new_server(now_ns, cert_file, cert_len, key_file, key_len)` is
+  unchanged and preserves the legacy behavior: no server ALPN list/callback is
+  installed, so a client ALPN offer is accepted and the handshake completes
+  with no negotiated protocol (matching the pre-ALPN release). Passing
+  `alpn_len == 0` to `anq_conn_new_server_alpn` behaves the same way. HTTP/3
+  callers must use the new constructor or setter with `"h3"` to enforce ALPN.
+- `anq_conn_alpn(c, out, cap)` returns the TLS-negotiated ALPN protocol for
+  either a client or server connection: it copies up to the selected protocol
+  name into `out` and returns its byte length. It returns 0 before negotiation
+  completes, after a failed handshake, or when no protocol was selected
+  (legacy server), `ANQ_ERR_BUFFER_TOO_SMALL` (-2) if `cap` is too small, and
+  `ANQ_ERR_INVALID_HANDLE` (-7) for an invalid handle. `out == NULL` is a size
+  query. OpenSSL dependency: selection/query use OpenSSL 3.5's
+  `SSL_CTX_set_alpn_select_cb`, `SSL_select_next_proto`,
+  `SSL_CTX_set_client_hello_cb`/`SSL_client_hello_get0_ext` and
+  `SSL_get0_alpn_selected` (crypto/TLS remains entirely in the statically
+  linked OpenSSL; no ALPN policy logic is implemented in AnLang or in the C
+  bridge beyond matching via `SSL_select_next_proto`).
 
 Result structs (`anq_header`, `anq_frame_info`, `anq_open_result`,
 `anq_hp_result`, `anq_event`, `anq_ack_range`) contain only `uint64_t`
@@ -217,10 +266,13 @@ replacement:
   OpenSSL QUIC callback-level exports. Callers drive datagrams with
   `anq_conn_recv`/`anq_conn_send`, timers with `anq_conn_expiry`, and streams
   with `anq_conn_stream_*`/events. HTTP/3 framing lives outside this library.
-- **Configuration surface**: `anq_conn_new_client` supports ALPN, SNI, CA-file
-  verification and `anq_conn_new_server` takes a certificate chain/key path;
-  custom connection IDs/tokens, 0-RTT, server ALPN selection, certificate
-  callbacks and resumption/tickets are not configurable over the C ABI.
+- **Configuration surface**: `anq_conn_new_client` supports ALPN, SNI and
+  CA-file verification; `anq_conn_new_server_alpn`/`anq_conn_set_server_alpn`
+  configure server ALPN selection (with `anq_conn_new_server` keeping the
+  legacy no-server-ALPN behavior) and `anq_conn_alpn` queries the negotiated
+  protocol. Both ALPN arguments are a single protocol name; multiple server
+  ALPN protocols, custom connection IDs/tokens, 0-RTT, certificate callbacks
+  and resumption/tickets are not configurable over the C ABI.
 - **Session state not exported**: peer transport parameters, path challenge
   initiation (`conn_path_challenge`), application-level stream reset/stop
   frame enqueueing and some internal diagnostics remain AnLang-only. Frame
@@ -242,7 +294,7 @@ replacement:
 `tests/capi_smoke.py` (ctypes). Current output:
 
 ```text
-capi_smoke: 519 checks, 0 failures
+capi_smoke: 531 checks, 0 failures
 capi_smoke: RFC 9001 vectors A.1-A.5 + 3 cipher suites (AES-128-GCM,
 AES-256-GCM, ChaCha20-Poly1305) checked through C ABI
 capi_smoke: differential corpus via C ABI: 440 frame cases, 500 header cases,
@@ -262,7 +314,11 @@ key update, plus all three cipher suites' short/Handshake round-trips, tamper
 rejection and key-update round-trips; header-protection mask/apply/remove;
 multi-packet datagrams; buffer-too-small/size-query paths; null/invalid handle
 and free paths; an in-process OpenSSL TLS handshake with bidirectional stream
-transfers, events, key update and close; and differential replay of the
+transfers, events, key update and close; server ALPN negotiation (matching
+`"h3"` on client and server, configured via constructor and pre-handshake
+setter, negotiated-ALPN query/size query, mismatch `"not-h3"` rejected with
+`no_application_protocol` error `0x178`, missing client ALPN offer rejected,
+legacy server accepting with empty negotiated ALPN); and differential replay of the
 existing `tests/diff_test.py` frame/header corpora and the 132 non-empty
 `tests/session_diff.py` 1-RTT frame payloads through the C ABI, comparing
 every verdict/field with `build/oracle_tool`.

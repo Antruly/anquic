@@ -174,10 +174,11 @@ Version Negotiation、Retry、Reset、传输参数）、`frame.anl`（全部帧�
 
 `make lib` 生成 `build/libanquic.so` 与公开头文件
 [`include/anquic.h`](include/anquic.h)，供 C/C++ 消费者（例如 libuvcpp /
-HttpArena 的 QUIC/H3 层）使用。导出 92 个 `anq_*` 函数，覆盖变长整数/包头/
+HttpArena 的 QUIC/H3 层）使用。导出 95 个 `anq_*` 函数，覆盖变长整数/包头/
 Version Negotiation/Retry 编解码、帧解析/构建与 ACK range、包保护/包头保护/
 HKDF（复用持久化 OpenSSL cipher 上下文），以及 sans-IO 连接/TLS 句柄
-（datagram 喂入/轮询、定时器、流、事件、CID 与 traffic secret）：
+（datagram 喂入/轮询、定时器、流、事件、CID、traffic secret 与服务端 ALPN
+配置/协商结果查询）：
 
 ```c
 #include "anquic.h"
@@ -214,9 +215,9 @@ OpenSSL 3.5.9。所有差异均在 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) �
   与流数据一致性。
 - `tests/fuzz_test.anl` — 2500 个随机/变异对抗 datagram + 80 轮对抗握手序列。
 - `tests/capi_smoke.py` + `tests/capi_smoke.c` — 通过
-  `build/libanquic.so` 的 **519** 条 C ABI 断言（varint/包头/帧/RFC 9001
-  A.1–A.5 与三种密码套件/HP/包/session、buffer-too-small/size-query 与无效
-  句柄），并复跑 **440** 帧、**500** 包头及 **132** 个 session_diff 1-RTT
+  `build/libanquic.so` 的 **531** 条 C ABI 断言（varint/包头/帧/RFC 9001
+  A.1–A.5 与三种密码套件/HP/包/session、服务端 ALPN 匹配/不匹配/旧行为及协商
+  结果查询、buffer-too-small/size-query 与无效句柄），并复跑 **440** 帧、**500** 包头及 **132** 个 session_diff 1-RTT
   帧 payload 用例与 `build/oracle_tool` 字段一致；另含 C11 头文件 smoke。
 - `tests/diff_test.py` — 对 ngtcp2：440 帧、314 传输参数、500 包头用例，
   0 个未归类差异；13 类已分类差异。

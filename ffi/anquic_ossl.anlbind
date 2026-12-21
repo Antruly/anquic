@@ -216,6 +216,24 @@
       (ret c-int32)
       (effects pure)
       (unwind none))
+    (fn tls_set_alpn_list
+      (symbol "anquic_tls_set_alpn_list")
+      (params (b (ptr c-void)) (ctx (ptr c-void)) (protos (ptr-const c-uchar)) (len c-int64))
+      (ret c-int32)
+      (effects alloc)
+      (unwind none))
+    (fn tls_alpn_len
+      (symbol "anquic_tls_alpn_len")
+      (params (b (ptr-const c-void)))
+      (ret c-int64)
+      (effects pure)
+      (unwind none))
+    (fn tls_alpn_copy
+      (symbol "anquic_tls_alpn_copy")
+      (params (b (ptr c-void)) (dst (ptr c-uchar)) (cap c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
     (fn cb_send
       (symbol "anquic_cb_send")
       (params (b (ptr c-void)) (buf (ptr-const c-uchar)) (len c-int64) (consumed (ptr c-void)))

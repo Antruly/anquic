@@ -109,8 +109,15 @@ claimed as compliant:
   threshold model with basic slow start/avoidance.
 - **TLS**: certificate verification is available through
   `config_client_verify`/CA file for clients; the server loads a certificate
-  chain and key.  Server-side ALPN selection is not configured, and session
-  tickets/resumption are not exposed.
+  chain and key.  Server-side ALPN selection is configurable through
+  `config_server_alpn`/`anq_conn_new_server_alpn` (OpenSSL
+  `SSL_CTX_set_alpn_select_cb` + `SSL_select_next_proto`, plus a ClientHello
+  callback requiring the ALPN extension when configured; no overlap or a
+  missing ALPN offer rejects with `no_application_protocol`, RFC 7301 §3.2,
+  QUIC CRYPTO_ERROR 0x178),
+  while the legacy empty server ALPN configuration accepts the handshake
+  without selecting a protocol.  Server certificate verification callbacks
+  and session tickets/resumption are not exposed.
 - **Split invariance** is tested at the datagram framing layer: `conn_recv`
   expects one complete QUIC datagram per call (a sans-IO datagram API has no
   partial-datagram state); reassembling a stream of length-prefixed datagrams

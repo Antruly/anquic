@@ -138,6 +138,9 @@ p_packet_open = proto("anq_packet_open", i32, i64, c_void_p, u64, u64, u64, i32,
 
 p_conn_new_client = proto("anq_conn_new_client", i64, u64, u8p, u64, u8p, u64, u8p, u64, i32)
 p_conn_new_server = proto("anq_conn_new_server", i64, u64, u8p, u64, u8p, u64)
+p_conn_new_server_alpn = proto("anq_conn_new_server_alpn", i64, u64, u8p, u64, u8p, u64, u8p, u64)
+p_conn_set_server_alpn = proto("anq_conn_set_server_alpn", i32, i64, u8p, u64)
+p_conn_alpn = proto("anq_conn_alpn", i64, i64, c_void_p, u64)
 p_conn_free = proto("anq_conn_free", None, i64)
 p_conn_recv = proto("anq_conn_recv", i64, i64, u8p, u64, u64)
 p_conn_send = proto("anq_conn_send", i64, i64, u64, c_void_p, u64)
@@ -931,6 +934,129 @@ check("conn closing/closed state", p_conn_is_closing(hc) == 1 or p_conn_is_close
 p_conn_free(hc)
 p_conn_free(hs)
 p_conn_free(0)
+
+# ---- 6b. server ALPN negotiation and query ----
+def conn_alpn(c):
+    n = p_conn_alpn(c, None, 0)
+    if n <= 0:
+        return n, b""
+    b = (ctypes.c_ubyte * n)()
+    m = p_conn_alpn(c, b, n)
+    return m, bytes(b[:m])
+
+
+def run_alpn_case(client_alpn, make_server):
+    t0 = 1000
+    t = t0
+    hc = p_conn_new_client(t0, client_alpn, len(client_alpn), b"", 0, b"", 0, 0)
+    hs = make_server(t0)
+    recv_errs = []
+
+    def send_all(src, dst):
+        while True:
+            n = p_conn_send(src, t, sendbuf, 65535)
+            if n <= 0:
+                if n < 0:
+                    recv_errs.append(n)
+                break
+            r = p_conn_recv(dst, bytes(sendbuf[:n]), n, t)
+            if r != 0:
+                recv_errs.append(r)
+                return
+
+    for _ in range(40):
+        send_all(hc, hs)
+        send_all(hs, hc)
+        t += 1_000_000
+        if recv_errs or (p_conn_hs_complete(hc) and p_conn_hs_complete(hs)):
+            break
+    if not recv_errs:
+        send_all(hc, hs)
+        send_all(hs, hc)
+    return hc, hs, recv_errs
+
+
+check("conn alpn invalid handle",
+      p_conn_alpn(0, None, 0) == -7
+      and p_conn_set_server_alpn(0, b"h3", 2) == -7)
+check("conn server alpn constructor rejects bad args",
+      p_conn_new_server_alpn(1000, cert, len(cert), key, len(key), None, 2) == 0
+      and p_conn_new_server_alpn(1000, cert, len(cert), key, len(key), b"h3", 256) == 0)
+hc_ok, hs_ok, errs_ok = run_alpn_case(
+    b"h3", lambda t: p_conn_new_server_alpn(
+        t, cert, len(cert), key, len(key), b"h3", 2))
+check("conn alpn match handshake complete",
+      hc_ok != 0 and hs_ok != 0 and not errs_ok
+      and p_conn_hs_complete(hc_ok) == 1 and p_conn_hs_complete(hs_ok) == 1)
+check("conn alpn match selected h3",
+      conn_alpn(hc_ok) == (2, b"h3") and conn_alpn(hs_ok) == (2, b"h3"))
+alpn_small = (ctypes.c_ubyte * 1)()
+check("conn alpn size query and small buffer",
+      p_conn_alpn(hc_ok, None, 0) == 2 and p_conn_alpn(hc_ok, alpn_small, 1) == -2)
+p_conn_free(hc_ok)
+p_conn_free(hs_ok)
+
+hc_bad, hs_bad, errs_bad = run_alpn_case(
+    b"not-h3", lambda t: p_conn_new_server_alpn(
+        t, cert, len(cert), key, len(key), b"h3", 2))
+check("conn alpn mismatch rejected with no_application_protocol",
+      hc_bad != 0 and hs_bad != 0
+      and p_conn_hs_complete(hc_bad) == 0 and p_conn_hs_complete(hs_bad) == 0
+      and p_conn_error(hs_bad) == 0x178 and p_conn_error(hc_bad) == 0x178
+      and 0x178 in errs_bad)
+check("conn alpn mismatch no selection",
+      conn_alpn(hc_bad) == (0, b"") and conn_alpn(hs_bad) == (0, b""))
+p_conn_free(hc_bad)
+p_conn_free(hs_bad)
+
+hc_none, hs_none, errs_none = run_alpn_case(
+    b"", lambda t: p_conn_new_server_alpn(
+        t, cert, len(cert), key, len(key), b"h3", 2))
+check("conn alpn missing client offer rejected",
+      hc_none != 0 and hs_none != 0
+      and p_conn_hs_complete(hc_none) == 0 and p_conn_hs_complete(hs_none) == 0
+      and p_conn_error(hs_none) == 0x178 and 0x178 in errs_none)
+p_conn_free(hc_none)
+p_conn_free(hs_none)
+
+h_pre = p_conn_new_server(1000, cert, len(cert), key, len(key))
+check("conn set server alpn before handshake and validates args",
+      h_pre != 0 and p_conn_set_server_alpn(h_pre, b"h3", 2) == 0
+      and p_conn_set_server_alpn(h_pre, None, 2) == -1
+      and p_conn_set_server_alpn(h_pre, b"h3", 256) == -1)
+p_conn_free(h_pre)
+
+holder = {}
+
+
+def make_setter_server(t):
+    s = p_conn_new_server(t, cert, len(cert), key, len(key))
+    holder["s"] = s
+    holder["rc"] = p_conn_set_server_alpn(s, b"h3", 2)
+    return s
+
+
+hc_set, hs_set, errs_set = run_alpn_case(b"h3", make_setter_server)
+check("conn set server alpn affects handshake",
+      holder.get("rc") == 0 and not errs_set
+      and p_conn_hs_complete(hc_set) == 1
+      and p_conn_hs_complete(hs_set) == 1
+      and conn_alpn(hc_set) == (2, b"h3") and conn_alpn(hs_set) == (2, b"h3"))
+check("conn set server alpn rejects client / late calls",
+      p_conn_set_server_alpn(hc_set, b"h3", 2) == -1
+      and p_conn_set_server_alpn(hs_set, b"h3", 2) == -1)
+p_conn_free(hc_set)
+p_conn_free(hs_set)
+
+hc_legacy, hs_legacy, errs_legacy = run_alpn_case(
+    b"not-h3", lambda t: p_conn_new_server(t, cert, len(cert), key, len(key)))
+check("conn legacy server accepts without ALPN selection",
+      not errs_legacy and p_conn_hs_complete(hc_legacy) == 1
+      and p_conn_hs_complete(hs_legacy) == 1
+      and conn_alpn(hc_legacy) == (0, b"")
+      and conn_alpn(hs_legacy) == (0, b""))
+p_conn_free(hc_legacy)
+p_conn_free(hs_legacy)
 
 print(f"capi_smoke: {checks} checks, {len(failures)} failures")
 print(f"capi_smoke: RFC 9001 vectors A.1-A.5 + 3 cipher suites (AES-128-GCM, "
