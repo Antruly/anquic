@@ -2,7 +2,7 @@
   (module anquic.interval)
 
   (import "util.anl"
-    (only b_get_u64 b_set_u64 b_move_within buf_new b_len max_u64 min_u64))
+    (only b_move_within buf_new b_len max_u64 min_u64))
 
   (type struct iv_res
     (field ok bool)
@@ -27,7 +27,7 @@
     (let go (const bool true))
     (while (and go (lt i n))
       (do
-        (let hi (call b_get_u64 h (add (mul i (const u64 16)) (const u64 8))))
+        (let hi (bytes.load_u64_le_unchecked h (add (mul i (const u64 16)) (const u64 8))))
         (if (ge hi off)
           (do (set go (const bool false)))
           (do (set i (add i (const u64 1)))))))
@@ -38,8 +38,8 @@
     (let go2 (const bool true))
     (while (and go2 (lt j n))
       (do
-        (let lo2 (call b_get_u64 h (mul j (const u64 16))))
-        (let hi2 (call b_get_u64 h (add (mul j (const u64 16)) (const u64 8))))
+        (let lo2 (bytes.load_u64_le_unchecked h (mul j (const u64 16))))
+        (let hi2 (bytes.load_u64_le_unchecked h (add (mul j (const u64 16)) (const u64 8))))
         (if (gt lo2 mhi)
           (do (set go2 (const bool false)))
           (do
@@ -58,8 +58,8 @@
         (let mv (call b_move_within h (mul (add i (const u64 1)) (const u64 16))
                    (mul j (const u64 16)) (mul tail_cnt (const u64 16)))))
       (do))
-    (let s0 (call b_set_u64 h (mul i (const u64 16)) mlo))
-    (let s1 (call b_set_u64 h (add (mul i (const u64 16)) (const u64 8)) mhi))
+    (let s0 (bytes.store_u64_le h (mul i (const u64 16)) mlo))
+    (let s1 (bytes.store_u64_le h (add (mul i (const u64 16)) (const u64 8)) mhi))
     (return (make iv_res (field ok (const bool true)) (field count newn))))
 
   ;; Contiguous end starting at 0.
@@ -70,11 +70,11 @@
     (if (eq n (const u64 0))
       (do (return (const u64 0)))
       (do))
-    (let lo (call b_get_u64 h (const u64 0)))
+    (let lo (bytes.load_u64_le_unchecked h (const u64 0)))
     (if (ne lo (const u64 0))
       (do (return (const u64 0)))
       (do))
-    (return (call b_get_u64 h (const u64 8))))
+    (return (bytes.load_u64_le_unchecked h (const u64 8))))
 
   (fn iv_new
     (params)
