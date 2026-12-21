@@ -39,6 +39,21 @@ Entries are generated from conventional commit subjects.
 - Repository documentation and rules: bilingual READMEs, CONTRIBUTING,
   SECURITY, GOVERNANCE, CODE_OF_CONDUCT, DISCLAIMER, AGENTS,
   THIRD_PARTY_NOTICES, CI/PR-title workflows and Makefile targets.
+- C ABI shared library (`make lib` -> `build/libanquic.so`,
+  `include/anquic.h`, 92 `anq_*` exports) exposing varint/header/VN/Retry,
+  frame parse/build and ACK ranges, packet protection/header protection/HKDF
+  with persistent OpenSSL contexts, and a sans-IO connection/TLS handle;
+  built with `ffi-emit-llvm` + `clang -fPIC -shared` linking the bridge/shim
+  and workspace OpenSSL 3.5 static archives (version script exports only
+  `anq_*`).
+- C ABI tests (`tests/capi_smoke.py`, `tests/capi_smoke.c`), C11 header smoke,
+  microbenchmark harness (`tests/bench/bench_capi.c`, `make capi-bench`), and
+  `docs/C_API.md` covering ownership/errors/threading/linking/gaps and
+  copy-inclusive ns/op + callgrind instruction results.
+- Zero-copy header/frame parse path (`pkt_parse_meta` in `src/wire.anl`) and
+  byte-buffer variants (`conn_send_buf`, `conn_*_into`, `retry_tag_into`)
+  used by the C ABI to avoid transient AnLang string allocations on
+  per-packet paths; existing AnLang APIs and semantics are unchanged.
 
 ### Changed
 

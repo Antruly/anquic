@@ -64,6 +64,9 @@ make session-test          # ngtcp2 会话与 1-RTT 错误码差分
 make split-test            # 仅 split-invariance
 make fuzz-test             # 对抗性包/序列 fuzz
 make bench                 # ngtcp2/anquic 交替基准
+make lib                   # 生成 build/libanquic.so 与 include/anquic.h（C ABI）
+make capi-test             # C ABI ctypes 测试 + C11 头文件 smoke
+make capi-bench            # C ABI 微基准二进制
 ```
 
 工具链与参考路径覆盖：
@@ -166,6 +169,33 @@ Version Negotiation、Retry、Reset、传输参数）、`frame.anl`（全部帧�
 返回 `frame_info`（`ok`、`err`、`ftype`、`next`、`ack_eliciting` 及帧字段）；
 `frame_put_*` 将帧序列化到 `bytes` 缓冲。
 
+
+### C ABI 共享库
+
+`make lib` 生成 `build/libanquic.so` 与公开头文件
+[`include/anquic.h`](include/anquic.h)，供 C/C++ 消费者（例如 libuvcpp /
+HttpArena 的 QUIC/H3 层）使用。导出 92 个 `anq_*` 函数，覆盖变长整数/包头/
+Version Negotiation/Retry 编解码、帧解析/构建与 ACK range、包保护/包头保护/
+HKDF（复用持久化 OpenSSL cipher 上下文），以及 sans-IO 连接/TLS 句柄
+（datagram 喂入/轮询、定时器、流、事件、CID 与 traffic secret）：
+
+```c
+#include "anquic.h"
+anq_conn c = anq_conn_new_client(now_ns, (const uint8_t *)"h3", 2, NULL, 0,
+                                 NULL, 0, 0);
+int64_t n = anq_conn_send(c, now_ns, out, out_cap);
+anq_conn_free(c);
+```
+
+构建使用 `anlangc ffi-emit-llvm` 加 `clang -fPIC -shared`，与 bridge/shim 及
+工作区 OpenSSL 3.5 静态库一起链接（shim 的 AES-NI/GCM 快路径符号不在
+`libcrypto.so.3` 的动态导出表中）；因此 `ldd` 仅显示 `libm`/`libc`，且
+`ffi/anquic_capi.map` 仅导出 `anq_*`。句柄为单线程；AnLang runtime 全局分配器
+无锁，多线程需外部加锁或每线程 `dlopen`/`dlmopen`。所有权、错误码、线程安全、
+集成缺口（非 ngtcp2 drop-in、配置/peer 参数缺口与 caller buffer 拷贝口径）
+及 C ABI 微基准表（非 HttpArena 结果）见
+[`docs/C_API.md`](docs/C_API.md)。
+
 ## 合规与差分
 
 参考行为来自 ngtcp2 1.28.0（`libngtcp2` + `libngtcp2_crypto_ossl`）与
@@ -183,6 +213,11 @@ OpenSSL 3.5.9。所有差异均在 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) �
 - `tests/split_test.anl` — **5** 条断言：1/7/13/64/1200 字节切分下的双向握手
   与流数据一致性。
 - `tests/fuzz_test.anl` — 2500 个随机/变异对抗 datagram + 80 轮对抗握手序列。
+- `tests/capi_smoke.py` + `tests/capi_smoke.c` — 通过
+  `build/libanquic.so` 的 **519** 条 C ABI 断言（varint/包头/帧/RFC 9001
+  A.1–A.5 与三种密码套件/HP/包/session、buffer-too-small/size-query 与无效
+  句柄），并复跑 **440** 帧、**500** 包头及 **132** 个 session_diff 1-RTT
+  帧 payload 用例与 `build/oracle_tool` 字段一致；另含 C11 头文件 smoke。
 - `tests/diff_test.py` — 对 ngtcp2：440 帧、314 传输参数、500 包头用例，
   0 个未归类差异；13 类已分类差异。
 - `tests/session_diff.py` — ngtcp2 进程内完整 TLS 握手与双向 STREAM 交换，
@@ -241,6 +276,8 @@ valk 参考物（`/home/zwy/projects/http3-refs/valk`）仅包含 `lib/src` 与
   分类与范围限制。
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — 基准协议、结果、目标状态、
   瓶颈与缺失原语。
+- [`docs/C_API.md`](docs/C_API.md) — C ABI 共享库、所有权、错误码、OpenSSL
+  链接、线程安全、集成缺口与 C ABI 微基准。
 - [`CONTRIBUTING.md`](CONTRIBUTING.md)、[`GOVERNANCE.md`](GOVERNANCE.md)、
   [`SECURITY.md`](SECURITY.md)、[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)、
   [`DISCLAIMER.md`](DISCLAIMER.md)、[`AGENTS.md`](AGENTS.md)、
@@ -254,7 +291,8 @@ Pre-1.0，持续开发中。在当前 AnLang 工具链快照与 Linux x86_64 上
 通过；第一阶段性能目标（全部负载 ≥1.2× ngtcp2，见 `docs/BENCHMARKS.md`）与
 第二阶段（≥1.3×）均已在全部八项负载上达成；第四轮大负载目标亦达成
 （`initial_handshake` 与 `session_throughput` wall 1.59×、指令数 1.56×，
-RSS 低于 ngtcp2）。
+RSS 低于 ngtcp2）。C ABI 共享库（`make lib`）、`make capi-test` 测试与
+`make capi-bench` 微基准同样通过，详见 [`docs/C_API.md`](docs/C_API.md)。
 
 ## 许可证
 

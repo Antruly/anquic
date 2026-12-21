@@ -72,6 +72,9 @@ make session-test          # ngtcp2 session + 1-RTT error-code differential
 make split-test            # split-invariance only
 make fuzz-test             # adversarial packet/sequence fuzz
 make bench                 # ngtcp2/anquic alternating benchmark
+make lib                   # build/libanquic.so + include/anquic.h (C ABI)
+make capi-test             # C ABI ctypes suite + C11 header smoke
+make capi-bench            # C ABI microbenchmark binary
 ```
 
 Toolchain and reference overrides:
@@ -177,6 +180,36 @@ encrypt, and protect packets; `frame_parse` decodes one frame and returns a
 `frame_info` with `ok`, `err`, `ftype`, `next`, `ack_eliciting`, and frame
 fields; `frame_put_*` serialize frames into a `bytes` buffer.
 
+
+### C ABI shared library
+
+`make lib` builds `build/libanquic.so` with the public header
+[`include/anquic.h`](include/anquic.h) for C/C++ consumers (for example a
+libuvcpp/HttpArena QUIC/H3 layer). It exports 92 `anq_*` functions covering
+varint/header/Version Negotiation/Retry encode-decode, frame parse/build and
+ACK ranges, packet protection/header protection/HKDF (persistent OpenSSL
+cipher contexts), and a sans-IO connection/TLS handle (datagram feed/poll,
+timers, streams, events, CIDs and traffic secrets):
+
+```c
+#include "anquic.h"
+anq_conn c = anq_conn_new_client(now_ns, (const uint8_t *)"h3", 2, NULL, 0,
+                                 NULL, 0, 0);
+int64_t n = anq_conn_send(c, now_ns, out, out_cap);
+anq_conn_free(c);
+```
+
+Build uses `anlangc ffi-emit-llvm` plus `clang -fPIC -shared` linking the
+bridge/shim and the workspace OpenSSL 3.5 static archives (the shim's
+AES-NI/GCM fast entry points are not exported by `libcrypto.so.3`); `ldd`
+therefore shows only `libm`/`libc`, and `ffi/anquic_capi.map` exports only
+`anq_*`. Handles are single-threaded; the AnLang runtime allocator is
+process-global and unsynchronized (use an external lock or per-thread
+`dlopen`/`dlmopen`). See [`docs/C_API.md`](docs/C_API.md) for ownership, error
+codes, thread-safety notes, integration gaps (not a drop-in ngtcp2 API,
+configuration/peer-parameter gaps and the caller-buffer copy boundary) and
+the C ABI microbenchmark tables (not HttpArena results).
+
 ## Compliance
 
 Reference behavior is ngtcp2 1.28.0 (`libngtcp2` + `libngtcp2_crypto_ossl`)
@@ -196,6 +229,12 @@ citations in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).
   stream data under 1/7/13/64/1200-byte datagram framing splits.
 - `tests/fuzz_test.anl` — 2500 adversarial random/mutated datagrams plus an
   80-round adversarial handshake sequence.
+- `tests/capi_smoke.py` + `tests/capi_smoke.c` — **519** C ABI assertions
+  through `build/libanquic.so` (varint/header/frame/RFC 9001 A.1–A.5 + three
+  cipher suites/HP/packets/session, buffer-too-small/size-query and invalid
+  handles), replaying **440** frame, **500** header and **132** session_diff
+  1-RTT frame payload cases against `build/oracle_tool` with matching fields;
+  plus a C11 header smoke.
 - `tests/diff_test.py` — **440** frame, **314** transport-parameter, and
   **500** packet-header cases vs ngtcp2: 0 unexpected mismatches; 13 classified
   divergence categories.
@@ -222,7 +261,9 @@ Protocol: `taskset -c 0`, internal warmup, 3 passes × 15 alternating rounds
 (45 samples), median / min over 45 samples, max RSS via `/usr/bin/time`; host
 Intel Core Ultra 5 125H, clang 18.1.3, OpenSSL 3.5.9, ngtcp2 1.28.0-DEV.
 Ratios > 1.0 favour anquic (ns workloads: ngtcp2/anquic; MB/s workloads:
-anquic/ngtcp2).  Step 1 target is ≥1.2×; Step 2 is ≥1.3×.
+anquic/ngtcp2).  The C ABI shared library (`make lib`), `make capi-test` tests and
+`make capi-bench` microbenchmarks pass as well; see
+[`docs/C_API.md`](docs/C_API.md).  Step 1 target is ≥1.2×; Step 2 is ≥1.3×.
 
 | Workload | Unit | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | Step 1 | Step 2 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
@@ -259,6 +300,9 @@ notes.
   coverage, classified divergences, known scope limits.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — benchmark protocol, results,
   target status, bottlenecks and missing primitives.
+- [`docs/C_API.md`](docs/C_API.md) — C ABI shared library, ownership, error
+  codes, OpenSSL linking, thread safety, integration gaps and C ABI
+  microbenchmarks.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md), [`GOVERNANCE.md`](GOVERNANCE.md),
   [`SECURITY.md`](SECURITY.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md),
   [`DISCLAIMER.md`](DISCLAIMER.md), [`AGENTS.md`](AGENTS.md),
@@ -274,7 +318,9 @@ snapshot.  Step 1 performance targets (≥1.2× over ngtcp2 on every workload,
 see `docs/BENCHMARKS.md`) and Step 2 (≥1.3×) are met on all eight workloads;
 the fourth-round large-payload targets are also met (`initial_handshake` and
 `session_throughput` 1.59× wall, 1.56× instructions over ngtcp2, RSS below
-ngtcp2).
+ngtcp2).  The C ABI shared library (`make lib`), `make capi-test` tests and
+`make capi-bench` microbenchmarks pass as well; see
+[`docs/C_API.md`](docs/C_API.md).
 
 ## License
 
