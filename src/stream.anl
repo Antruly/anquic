@@ -3,7 +3,7 @@
 
   (import "util.anl"
     (only buf_new buf_out b_len b_set_len b_reserve b_append_str b_append_u8
-          b_get_u64 b_set_u64 b_get_i64 b_set_i64 b_ensure_len b_copy_from
+          b_get_u64 b_set_u64 b_get_i64 b_set_i64 b_ensure_len b_ensure_len_uninit b_copy_from
           b_zero b_ptr_at b_as_string b_slice_to_string b_take_string
           b_append_zeros min_u64 max_u64))
   (import "interval.anl" (only iv_add iv_contig iv_new))
@@ -212,7 +212,10 @@
         (let rb (call stream_ensure_recv_buf tbl slot))
         (let curlen (bytes.len rb))
         (let need (call max_u64 curlen endo))
-        (let el (call b_ensure_len rb need))
+        ;; Gaps beyond the contiguous prefix are never exposed by
+        ;; stream_read_data and are overwritten before any contiguous read
+        ;; reaches them, so the new tail does not need zero-filling.
+        (let el (call b_ensure_len_uninit rb need))
         (let cp (call b_copy_from rb off src_h src_off lenv))
         (let sln (call b_set_u64 tbl (add slot (call s_recv_len)) need)))
       (do))

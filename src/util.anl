@@ -727,6 +727,19 @@
     (let sl (call b_set_len h n))
     (return (and z sl)))
 
+  ;; Extend the logical length to n without zero-filling the new bytes.
+  ;; Callers must overwrite every newly exposed byte before it is read (used
+  ;; by reassembly buffers whose readable prefix is tracked separately).
+  (fn b_ensure_len_uninit
+    (params (h i64) (n u64))
+    (ret bool)
+    (effects io alloc)
+    (let cur (bytes.len h))
+    (if (ge cur n) (do (return (const bool true))) (do))
+    (let okr (bytes.reserve h n))
+    (if (not okr) (do (return (const bool false))) (do))
+    (return (call b_set_len h n)))
+
   (fn b_move_within
     (params (h i64) (dst u64) (src u64) (n u64))
     (ret bool)
