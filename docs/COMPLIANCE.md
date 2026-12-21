@@ -137,6 +137,26 @@ claimed as compliant:
   `disable_active_migration` TP is parsed and enforced against client migration.
   Multi-path/migrating address spoofing behaviors remain single-active-path
   sans-IO state machine scope.
+- **Recovery / congestion control / ECN / PMTU / pacing** (ANQ-3): packet and
+  time-threshold loss detection, PTO with exponential backoff, retransmission
+  queues, ACK ranges/ACK delay and persistent-congestion detection are
+  implemented; NewReno (default) and CUBIC (`conn_set_cc(..., 1)`, integer
+  cubic in packet units with 0.7 beta; TCP-friendly region is approximated)
+  update cwnd/ssthresh under the recovery period, and new stream data is
+  congestion-window gated while ACK-only packets remain unblocked.  ECN
+  state tracks per-space received ECT(0)/ECT(1)/CE counts from
+  `conn_recv_ecn`/`anq_conn_recv_ecn`, emits ACK_ECN frames, validates
+  ACK_ECN counts against sent ECT counts and monotonic history (disabling ECN
+  on validation failure per RFC 9000 13.4.2.2), and triggers a congestion
+  event on CE increase.  DPLPMTUD binary-search probes (PING+PADDING packets)
+  are sent with `conn_set_pmtu`, updated on ACK, backed off on loss, and emit
+  a `PMTU_UPDATED` event; max datagram size tracks the validated size.  Token
+  bucket pacing (`conn_set_pacing`) rates packets at cwnd/srtt with a 10-MTU
+  burst and reports timer wakeups through `conn_expiry`.  Not implemented:
+  BBR, full RFC 9002 spurious-loss/RACK refinements, ECN black-hole
+  detection timeout beyond count validation, and PMTU probes above the peer's
+  advertised `max_udp_payload_size` (local TP max UDP payload is fixed until
+  ANQ-4 configuration).
 - **DATAGRAM frames** (RFC 9221) and the `version_information` transport
   parameter wire handling are not yet complete (version_information parsing
   scaffolding exists; full v2/version negotiation is ANQ-4).

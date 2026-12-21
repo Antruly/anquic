@@ -583,6 +583,38 @@ int64_t anq_conn_peer_preferred_cid(anq_conn c, uint8_t *out, uint64_t cap);
 int64_t anq_conn_peer_preferred_reset_token(anq_conn c, uint8_t *out,
                                             uint64_t cap);
 
+
+/* ---- recovery / congestion control / ECN / PMTU / pacing ---- */
+
+/* CC algorithm: 0 = NewReno, 1 = CUBIC. */
+int32_t anq_conn_set_cc(anq_conn c, uint64_t alg);
+int64_t anq_conn_cwnd(anq_conn c);
+int64_t anq_conn_ssthresh(anq_conn c);
+int64_t anq_conn_bytes_in_flight(anq_conn c);
+int64_t anq_conn_congestion_events(anq_conn c);
+int64_t anq_conn_persistent_events(anq_conn c);
+int64_t anq_conn_pto_count(anq_conn c);
+/* ECN: host supplies the IP ECN codepoint (0 not-ECT, 1 ECT(1), 2 ECT(0),
+ * 3 CE) via anq_conn_recv_ecn / anq_conn_set_send_ecn.  Counts are per
+ * packet number space (0 Initial, 1 Handshake, 2 Application) and index
+ * (0 ECT(0), 1 ECT(1), 2 CE). */
+int32_t anq_conn_set_ecn(anq_conn c, int enable);
+int32_t anq_conn_set_send_ecn(anq_conn c, uint64_t codepoint);
+int64_t anq_conn_get_send_ecn(anq_conn c);
+int64_t anq_conn_recv_ecn(anq_conn c, const uint8_t *data, uint64_t len,
+                          uint64_t now_ns, uint64_t ecn);
+int64_t anq_conn_rx_ecn(anq_conn c, uint64_t space, uint64_t idx);
+int64_t anq_conn_tx_ecn(anq_conn c, uint64_t space, uint64_t idx);
+int64_t anq_conn_ecn_events(anq_conn c);
+/* PMTU discovery on/off with a configured upper bound (bytes). */
+int32_t anq_conn_set_pmtu(anq_conn c, int enable, uint64_t max_mtu);
+int64_t anq_conn_pmtu(anq_conn c);
+int64_t anq_conn_pmtu_max(anq_conn c);
+int64_t anq_conn_pmtu_probe_count(anq_conn c);
+int64_t anq_conn_pmtu_loss_count(anq_conn c);
+int32_t anq_conn_set_pacing(anq_conn c, int enable);
+int64_t anq_conn_pacing_tokens(anq_conn c);
+
 #ifdef __cplusplus
 }
 #endif

@@ -191,6 +191,20 @@ p_conn_peer_cid_seq = proto("anq_conn_peer_cid_seq", i64, i64)
 p_conn_peer_cid_for = proto("anq_conn_peer_cid_for_seq", i64, i64, u64, c_void_p, u64)
 p_conn_active_cid_cnt = proto("anq_conn_peer_active_cid_count", i64, i64)
 p_conn_peer_addr = proto("anq_conn_peer_addr", i64, i64, c_void_p, u64)
+p_conn_set_cc = proto("anq_conn_set_cc", i32, i64, u64)
+p_conn_cwnd = proto("anq_conn_cwnd", i64, i64)
+p_conn_cong_ev = proto("anq_conn_congestion_events", i64, i64)
+p_conn_set_ecn = proto("anq_conn_set_ecn", i32, i64, i32)
+p_conn_set_send_ecn = proto("anq_conn_set_send_ecn", i32, i64, u64)
+p_conn_recv_ecn = proto("anq_conn_recv_ecn", i64, i64, u8p, u64, u64, u64)
+p_conn_rx_ecn = proto("anq_conn_rx_ecn", i64, i64, u64, u64)
+p_conn_tx_ecn = proto("anq_conn_tx_ecn", i64, i64, u64, u64)
+p_conn_ecn_ev = proto("anq_conn_ecn_events", i64, i64)
+p_conn_set_pmtu = proto("anq_conn_set_pmtu", i32, i64, i32, u64)
+p_conn_pmtu = proto("anq_conn_pmtu", i64, i64)
+p_conn_pmtu_probes = proto("anq_conn_pmtu_probe_count", i64, i64)
+p_conn_set_pacing = proto("anq_conn_set_pacing", i32, i64, i32)
+p_conn_pacing_tok = proto("anq_conn_pacing_tokens", i64, i64)
 
 HEADER_FIELDS = [
     "ok", "err", "is_long", "is_vn", "is_retry", "version", "ptype",
@@ -1323,6 +1337,50 @@ check("capi disable migration flag",
       p_conn_set_disable_mig(hs_m, 1) == -1)  # server TLS already started
 p_conn_free(hc_m)
 p_conn_free(hs_m)
+
+# ---- 6e. ANQ-3 CC/ECN/PMTU/pacing via C ABI ----
+t = 1000
+hc_c = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_c = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+check("capi cc cubic set", p_conn_set_cc(hc_c, 1) == 0 and p_conn_cwnd(hc_c) > 0)
+t, _ = c_handshake(hc_c, hs_c, t)
+check("capi ecn enable", p_conn_set_ecn(hc_c, 1) == 0 and p_conn_set_ecn(hs_c, 1) == 0
+      and p_conn_set_send_ecn(hc_c, 2) == 0)
+check("capi ecn write", p_conn_stream_write(hc_c, 0, b"ecn-capi", 8, 0) == 0)
+n = p_conn_send(hc_c, t, sendbuf, 65535)
+dg = bytes(sendbuf[:n])
+check("capi ecn recv", n > 0 and p_conn_recv_ecn(hs_c, dg, n, t, 2) == 0)
+check("capi ecn counts",
+      p_conn_rx_ecn(hs_c, 2, 0) == 1 and p_conn_tx_ecn(hc_c, 2, 0) >= 1)
+na = p_conn_send(hs_c, t, sendbuf, 65535)
+check("capi ecn ack", na > 0 and p_conn_recv_ecn(hc_c, bytes(sendbuf[:na]), na, t, 2) == 0
+      and p_conn_ecn_ev(hc_c) == 0)
+check("capi pmtu set", p_conn_set_pmtu(hc_c, 1, 1400) == 0 and p_conn_pmtu(hc_c) == 1200)
+for _ in range(16):
+    while True:
+        n = p_conn_send(hc_c, t, sendbuf, 65535)
+        if n <= 0:
+            break
+        p_conn_recv(hs_c, bytes(sendbuf[:n]), n, t)
+    while True:
+        n = p_conn_send(hs_c, t, sendbuf, 65535)
+        if n <= 0:
+            break
+        p_conn_recv(hc_c, bytes(sendbuf[:n]), n, t)
+    t += 1_000_000
+check("capi pmtu raised", p_conn_pmtu(hc_c) > 1200 and p_conn_pmtu_probes(hc_c) > 0)
+check("capi pacing enable", p_conn_set_pacing(hc_c, 1) == 0)
+check("capi pacing write", p_conn_stream_write(hc_c, 4, b"p" * 20000, 20000, 0) == 0)
+burst = 0
+while True:
+    n = p_conn_send(hc_c, t, sendbuf, 65535)
+    if n <= 0:
+        break
+    burst += 1
+check("capi pacing burst limited", 0 < burst <= 16
+      and p_conn_pacing_tok(hc_c) >= 0 and p_conn_expiry(hc_c) > t)
+p_conn_free(hc_c)
+p_conn_free(hs_c)
 
 print(f"capi_smoke: {checks} checks, {len(failures)} failures")
 print(f"capi_smoke: RFC 9001 vectors A.1-A.5 + 3 cipher suites (AES-128-GCM, "

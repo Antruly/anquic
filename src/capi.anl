@@ -40,7 +40,12 @@
           conn_peer_active_cid_count conn_peer_has_preferred conn_peer_preferred_ipv4
           conn_peer_preferred_ipv4_port conn_peer_preferred_ipv6
           conn_peer_preferred_ipv6_port conn_peer_preferred_cid
-          conn_peer_preferred_reset_token conn_set_disable_active_migration))
+          conn_peer_preferred_reset_token conn_set_disable_active_migration
+          conn_set_cc conn_cwnd conn_ssthresh conn_bytes_in_flight conn_congestion_events
+          conn_persistent_events conn_pto_count conn_set_ecn conn_set_send_ecn conn_get_send_ecn
+          conn_recv_ecn conn_rx_ecn conn_tx_ecn conn_ecn_events conn_set_pmtu conn_pmtu
+          conn_pmtu_max conn_pmtu_probe_count conn_pmtu_loss_count conn_set_pacing
+          conn_pacing_tokens))
   (import "frame.anl"
     (only frame_parse frame_ack_eliciting frame_allowed
           frame_put_padding frame_put_ping frame_put_ack_header frame_put_ack_range
@@ -2648,5 +2653,240 @@
       (do (return (const i64 -7)))
       (do))
     (return (call capi_emit_str c (call conn_peer_preferred_reset_token (call capi_conn_inner c)) out cap)))
+
+
+  ;; ---- ANQ-3: recovery / congestion control / ECN / PMTU / pacing ----
+
+  (fn anq_conn_set_cc
+    (params (c i64) (alg u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_cc (call capi_conn_inner c) alg)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_cwnd
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_cwnd (call capi_conn_inner c)))))
+
+  (fn anq_conn_ssthresh
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_ssthresh (call capi_conn_inner c)))))
+
+  (fn anq_conn_bytes_in_flight
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_bytes_in_flight (call capi_conn_inner c)))))
+
+  (fn anq_conn_congestion_events
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_congestion_events (call capi_conn_inner c)))))
+
+  (fn anq_conn_persistent_events
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_persistent_events (call capi_conn_inner c)))))
+
+  (fn anq_conn_pto_count
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_pto_count (call capi_conn_inner c)))))
+
+  (fn anq_conn_set_ecn
+    (params (c i64) (enable i32))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_ecn (call capi_conn_inner c) (ne enable (const i32 0)))
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_send_ecn
+    (params (c i64) (cp u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_send_ecn (call capi_conn_inner c) cp)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_get_send_ecn
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_get_send_ecn (call capi_conn_inner c)))))
+
+  (fn anq_conn_recv_ecn
+    (params (c i64) (data u64) (len u64) (now u64) (cp u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (if (and (gt len (const u64 0)) (eq data (const u64 0)))
+      (do (return (const i64 -1)))
+      (do))
+    (let dh (call capi_in_bytes data len))
+    (let ds (call capi_view dh len))
+    (let er (call conn_recv_ecn (call capi_conn_inner c) ds (const u64 0) len now cp))
+    (bytes.free dh)
+    (return (cast wrap i64 er)))
+
+  (fn anq_conn_rx_ecn
+    (params (c i64) (space u64) (idx u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (or (not (call capi_conn_valid c)) (or (gt space (const u64 2)) (gt idx (const u64 2))))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_rx_ecn (call capi_conn_inner c) space idx))))
+
+  (fn anq_conn_tx_ecn
+    (params (c i64) (space u64) (idx u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (or (not (call capi_conn_valid c)) (or (gt space (const u64 2)) (gt idx (const u64 2))))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_tx_ecn (call capi_conn_inner c) space idx))))
+
+  (fn anq_conn_ecn_events
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_ecn_events (call capi_conn_inner c)))))
+
+  (fn anq_conn_set_pmtu
+    (params (c i64) (enable i32) (max_mtu u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_pmtu (call capi_conn_inner c) (ne enable (const i32 0)) max_mtu)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_pmtu
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_pmtu (call capi_conn_inner c)))))
+
+  (fn anq_conn_pmtu_max
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_pmtu_max (call capi_conn_inner c)))))
+
+  (fn anq_conn_pmtu_probe_count
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_pmtu_probe_count (call capi_conn_inner c)))))
+
+  (fn anq_conn_pmtu_loss_count
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_pmtu_loss_count (call capi_conn_inner c)))))
+
+  (fn anq_conn_set_pacing
+    (params (c i64) (enable i32))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_pacing (call capi_conn_inner c) (ne enable (const i32 0)))
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_pacing_tokens
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_pacing_tokens (call capi_conn_inner c)))))
 
 )

@@ -3,7 +3,7 @@
 `make lib` builds a self-contained C ABI shared library and public header for
 C/C++ consumers (for example a libuvcpp/HttpArena QUIC/H3 transport layer):
 
-- `include/anquic.h` — public header (types, error codes, 127 exported `anq_*`
+- `include/anquic.h` — public header (types, error codes, 148 exported `anq_*`
   functions, stable layout of the `uint64_t`-field result structs).
 - `build/libanquic.so` — AnLang protocol sources (`src/*.anl`, including
   `src/capi.anl`) plus `ffi/anquic_bridge.c`, `ffi/anquic_shim.c` and the
@@ -98,6 +98,17 @@ Additive exports: `anq_conn_set_preferred_address`,
 `anq_conn_peer_active_cid_count`, `anq_conn_peer_has_preferred`,
 `anq_conn_peer_preferred_{ipv4,ipv4_port,ipv6,ipv6_port,cid,reset_token}`.
 Addresses are opaque byte labels supplied by the host.
+
+## ANQ-3 additions (recovery, CC, ECN, PMTU, pacing)
+
+Additive exports: `anq_conn_set_cc`, `anq_conn_cwnd`, `anq_conn_ssthresh`,
+`anq_conn_bytes_in_flight`, `anq_conn_congestion_events`,
+`anq_conn_persistent_events`, `anq_conn_pto_count`, `anq_conn_set_ecn`,
+`anq_conn_set_send_ecn`, `anq_conn_get_send_ecn`, `anq_conn_recv_ecn`,
+`anq_conn_rx_ecn`, `anq_conn_tx_ecn`, `anq_conn_ecn_events`,
+`anq_conn_set_pmtu`, `anq_conn_pmtu`, `anq_conn_pmtu_max`,
+`anq_conn_pmtu_probe_count`, `anq_conn_pmtu_loss_count`,
+`anq_conn_set_pacing`, `anq_conn_pacing_tokens`.
 
 ## Conventions, errors and ownership
 
