@@ -46,6 +46,7 @@ typedef int64_t anq_handle;
 #define ANQ_ERRCODE_FRAME_ENCODING_ERROR 0x07
 #define ANQ_ERRCODE_PROTOCOL_VIOLATION 0x0a
 #define ANQ_ERRCODE_CRYPTO_ERROR_BASE 0x100
+#define ANQ_ERRCODE_VERSION_NEGOTIATION_ERROR 0x11
 
 /* Cipher suites (matches anquic_ossl cipher kind order). */
 #define ANQ_CIPHER_AES_128_GCM 0u
@@ -82,6 +83,8 @@ typedef int64_t anq_handle;
 #define ANQ_FRAME_CONNECTION_CLOSE 0x1cu
 #define ANQ_FRAME_CONNECTION_CLOSE_APP 0x1du
 #define ANQ_FRAME_HANDSHAKE_DONE 0x1eu
+#define ANQ_FRAME_DATAGRAM 0x30u
+#define ANQ_FRAME_DATAGRAM_LEN 0x31u
 
 /* Connection event kinds (values emitted by src/conn.anl). */
 #define ANQ_EVENT_HANDSHAKE_COMPLETE 1u
@@ -94,6 +97,10 @@ typedef int64_t anq_handle;
 #define ANQ_EVENT_PATH_RESPONSE 9u
 #define ANQ_EVENT_HANDSHAKE_CONFIRMED 10u
 #define ANQ_EVENT_VERSION_NEGOTIATION 11u
+#define ANQ_EVENT_DATAGRAM_RECEIVED 12u
+#define ANQ_EVENT_PATH_VALIDATED 13u
+#define ANQ_EVENT_PATH_VALIDATION_FAILED 14u
+#define ANQ_EVENT_PMTU_UPDATED 15u
 
 /* Parsed QUIC packet header (all fields are uint64_t; layout is fixed). */
 typedef struct anq_header {
@@ -614,6 +621,50 @@ int64_t anq_conn_pmtu_probe_count(anq_conn c);
 int64_t anq_conn_pmtu_loss_count(anq_conn c);
 int32_t anq_conn_set_pacing(anq_conn c, int enable);
 int64_t anq_conn_pacing_tokens(anq_conn c);
+
+
+/* ---- QUIC v2, DATAGRAM, configurable transport parameters, stream control ---- */
+
+/* Select QUIC version (1 or 0x6b3343cf) before the handshake starts. */
+int32_t anq_conn_set_version(anq_conn c, uint64_t version);
+int64_t anq_conn_version(anq_conn c);
+anq_cipher anq_cipher_new_initial_ver(const uint8_t *dcid, uint64_t dcid_len,
+                                      int is_server, int is_tx,
+                                      uint64_t version);
+anq_cipher anq_cipher_new_from_secret_ver(uint64_t kind, int is_tx,
+                                          const uint8_t *secret,
+                                          uint64_t secret_len,
+                                          uint64_t version);
+int64_t anq_packet_seal_long_ver(anq_cipher c, uint64_t ptype,
+                                 uint64_t version,
+                                 const uint8_t *dcid, uint64_t dcid_len,
+                                 const uint8_t *scid, uint64_t scid_len,
+                                 const uint8_t *token, uint64_t token_len,
+                                 uint64_t pn, uint64_t pn_len,
+                                 const uint8_t *payload, uint64_t payload_len,
+                                 uint8_t *out, uint64_t cap);
+/* DATAGRAM frame builder / connection send queue.  Received DATAGRAM frames
+ * are delivered as ANQ_EVENT_DATAGRAM_RECEIVED events. */
+int32_t anq_fb_datagram(anq_fb b, const uint8_t *data, uint64_t len);
+int32_t anq_conn_dgram_send(anq_conn c, const uint8_t *data, uint64_t len);
+int64_t anq_conn_dgram_pending(anq_conn c);
+int64_t anq_conn_dgram_recv_count(anq_conn c);
+int64_t anq_conn_dgram_send_count(anq_conn c);
+/* Local transport parameter configuration before handshake start. */
+int32_t anq_conn_set_max_idle_ms(anq_conn c, uint64_t ms);
+int32_t anq_conn_set_max_udp_payload_size(anq_conn c, uint64_t val);
+int32_t anq_conn_set_initial_max_data(anq_conn c, uint64_t val);
+int32_t anq_conn_set_initial_max_stream_data(anq_conn c, int bidi,
+                                             uint64_t val);
+int32_t anq_conn_set_initial_max_streams(anq_conn c, int bidi, uint64_t val);
+int32_t anq_conn_set_ack_delay_exponent(anq_conn c, uint64_t val);
+int32_t anq_conn_set_max_ack_delay(anq_conn c, uint64_t ms);
+int32_t anq_conn_set_active_connection_id_limit(anq_conn c, uint64_t val);
+int32_t anq_conn_set_max_datagram_frame_size(anq_conn c, uint64_t val);
+/* Queue RESET_STREAM / STOP_SENDING and increase receive MAX_STREAMS. */
+int32_t anq_conn_reset_stream(anq_conn c, uint64_t sid, uint64_t code);
+int32_t anq_conn_stop_sending(anq_conn c, uint64_t sid, uint64_t code);
+int32_t anq_conn_set_max_streams(anq_conn c, int bidi, uint64_t val);
 
 #ifdef __cplusplus
 }

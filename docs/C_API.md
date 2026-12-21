@@ -3,7 +3,7 @@
 `make lib` builds a self-contained C ABI shared library and public header for
 C/C++ consumers (for example a libuvcpp/HttpArena QUIC/H3 transport layer):
 
-- `include/anquic.h` — public header (types, error codes, 148 exported `anq_*`
+- `include/anquic.h` — public header (types, error codes, 170 exported `anq_*`
   functions, stable layout of the `uint64_t`-field result structs).
 - `build/libanquic.so` — AnLang protocol sources (`src/*.anl`, including
   `src/capi.anl`) plus `ffi/anquic_bridge.c`, `ffi/anquic_shim.c` and the
@@ -109,6 +109,19 @@ Additive exports: `anq_conn_set_cc`, `anq_conn_cwnd`, `anq_conn_ssthresh`,
 `anq_conn_set_pmtu`, `anq_conn_pmtu`, `anq_conn_pmtu_max`,
 `anq_conn_pmtu_probe_count`, `anq_conn_pmtu_loss_count`,
 `anq_conn_set_pacing`, `anq_conn_pacing_tokens`.
+
+## ANQ-4 additions (v2, DATAGRAM, transport parameters, stream control)
+
+Additive exports: `anq_conn_set_version`, `anq_conn_version`,
+`anq_cipher_new_initial_ver`, `anq_cipher_new_from_secret_ver`,
+`anq_packet_seal_long_ver`, `anq_fb_datagram`, `anq_conn_dgram_send`,
+`anq_conn_dgram_pending`, `anq_conn_dgram_recv_count`,
+`anq_conn_dgram_send_count`, the local TP setters
+`anq_conn_set_{max_idle_ms,max_udp_payload_size,initial_max_data,initial_max_stream_data,initial_max_streams,ack_delay_exponent,max_ack_delay,active_connection_id_limit,max_datagram_frame_size}`,
+and `anq_conn_reset_stream`, `anq_conn_stop_sending`,
+`anq_conn_set_max_streams`.  New event kinds: `ANQ_EVENT_DATAGRAM_RECEIVED`
+(12), `ANQ_EVENT_PATH_VALIDATED` (13), `ANQ_EVENT_PATH_VALIDATION_FAILED`
+(14), `ANQ_EVENT_PMTU_UPDATED` (15, code = new MTU).
 
 ## Conventions, errors and ownership
 

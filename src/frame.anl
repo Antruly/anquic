@@ -11,7 +11,8 @@
           frame_streams_blocked_bidi frame_streams_blocked_uni
           frame_new_connection_id frame_retire_connection_id
           frame_path_challenge frame_path_response frame_connection_close
-          frame_connection_close_app frame_handshake_done))
+          frame_connection_close_app frame_handshake_done
+          frame_datagram frame_datagram_len))
   (import "util.anl"
     (only varint_get varint_len varint_put_buf varint_encode
           rd_u8 buf_out b_take_string b_append_str b_append_u8 b_append_bytes
@@ -593,6 +594,28 @@
       (do))
     (return (call fi_path ftype (add off (const u64 8)) off)))
 
+  (fn parse_datagram_frame
+    (inline)
+    (params (s string) (off u64) (end u64) (ftype u64))
+    (ret frame_info)
+    (effects alloc)
+    (if (eq ftype (call frame_datagram_len))
+      (do
+        (let v1 (call varint_get s off end))
+        (if (not (get v1 ok))
+          (do (return (call fi_err off end (call err_frame_encoding))))
+          (do))
+        (let lenv (get v1 val))
+        (let p1 (get v1 next))
+        (if (gt lenv (sub end p1))
+          (do (return (call fi_err off end (call err_frame_encoding))))
+          (do))
+        (return (call fi_stream ftype (add p1 lenv) (const u64 0) (const u64 0)
+                  lenv p1 (const bool false))))
+      (do))
+    (return (call fi_stream ftype end (const u64 0) (const u64 0)
+              (sub end off) off (const bool false))))
+
   (fn parse_close_frame
     (inline)
     (params (s string) (off u64) (end u64) (ftype u64))
@@ -633,7 +656,9 @@
     (if (not (get tv ok)) (do (return (call fi_err off end (call err_frame_encoding)))) (do))
     (let ftype (get tv val))
     (let after (get tv next))
-    (if (gt ftype (const u64 30))
+    (if (and (gt ftype (const u64 30))
+             (and (ne ftype (call frame_datagram))
+                  (ne ftype (call frame_datagram_len))))
       (do (return (call fi_err off end (call err_frame_encoding))))
       (do))
     ;; Defined frame types must use the single-byte encoding (RFC 9000 12.4).
@@ -700,6 +725,9 @@
     (if (eq ftype (const u64 30))
       (do (return (call fi_limit (const u64 30) after (const bool true) (const u64 0))))
       (do))
+    (if (or (eq ftype (call frame_datagram)) (eq ftype (call frame_datagram_len)))
+      (do (return (call parse_datagram_frame s after end ftype)))
+      (do))
     (return (call fi_err off end (call err_frame_encoding))))
 
   ;; ---- frame allowance / ack-eliciting rules (RFC 9000 Table 3) ----
@@ -709,6 +737,9 @@
     (params (ftype u64) (pkt_kind u64))
     (ret bool)
     (effects)
+    (if (or (eq ftype (call frame_datagram)) (eq ftype (call frame_datagram_len)))
+      (do (return (or (eq pkt_kind (const u64 2)) (eq pkt_kind (const u64 3)))))
+      (do))
     (if (gt ftype (const u64 30)) (do (return (const bool false))) (do))
     (if (eq pkt_kind (const u64 3)) (do (return (const bool true))) (do))
     ;; Normalize STREAM range
@@ -1011,5 +1042,14 @@
     (ret unit)
     (effects alloc)
     (let a0 (bytes.append_u8 h (const u32 30)))
+    (return (const unit)))
+
+  (fn frame_put_datagram
+    (params (h i64) (data string))
+    (ret unit)
+    (effects alloc)
+    (let a0 (bytes.append_u8 h (const u32 49)))
+    (call varint_put_buf h (str.len data))
+    (let a1 (bytes.append_str h data))
     (return (const unit)))
 )

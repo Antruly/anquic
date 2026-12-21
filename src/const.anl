@@ -3,7 +3,7 @@
 
   ;; Protocol versions and packet types
   (fn quic_v1 (params) (ret u64) (effects) (return (const u64 1)))
-  (fn quic_v2 (params) (ret u64) (effects) (return (const u64 1796276687)))
+  (fn quic_v2 (params) (ret u64) (effects) (return (const u64 1798521807)))
   (fn max_varint (params) (ret u64) (effects) (return (const u64 4611686018427387903)))
   (fn pkt_type_initial (params) (ret u64) (effects) (return (const u64 0)))
   (fn pkt_type_0rtt (params) (ret u64) (effects) (return (const u64 1)))
@@ -45,6 +45,8 @@
   (fn frame_connection_close (params) (ret u64) (effects) (return (const u64 28)))
   (fn frame_connection_close_app (params) (ret u64) (effects) (return (const u64 29)))
   (fn frame_handshake_done (params) (ret u64) (effects) (return (const u64 30)))
+  (fn frame_datagram (params) (ret u64) (effects) (return (const u64 48)))
+  (fn frame_datagram_len (params) (ret u64) (effects) (return (const u64 49)))
 
   ;; Transport error codes (RFC 9000 20.1)
   (fn err_no_error (params) (ret u64) (effects) (return (const u64 0)))

@@ -1,7 +1,7 @@
 (anl 1
   (module anquic.aead)
 
-  (import "const.anl" (only cipher_aes128 cipher_aes256 cipher_chacha20
+  (import "const.anl" (only quic_v1 quic_v2 cipher_aes128 cipher_aes256 cipher_chacha20
                          evp_ctrl_aead_set_ivlen evp_ctrl_aead_get_tag evp_ctrl_aead_set_tag))
   (import "util.anl" (only buf_new buf_out buf_from_string buf_from_hex hex_encode_buf
                          b_len b_set_len b_reserve b_append_u8 b_append_str b_ptr_at
@@ -27,7 +27,7 @@
   ;;   176 hp_out16 scratch
   ;;   192 tag_tmp[16] scratch
 
-  (fn cipher_buf_size (params) (ret u64) (effects) (return (const u64 320)))
+  (fn cipher_buf_size (params) (ret u64) (effects) (return (const u64 384)))
   (fn o_ready (params) (ret u64) (effects) (return (const u64 0)))
   (fn o_kind (params) (ret u64) (effects) (return (const u64 8)))
   (fn o_tx (params) (ret u64) (effects) (return (const u64 16)))
@@ -43,6 +43,7 @@
   (fn o_zero (params) (ret u64) (effects) (return (const u64 160)))
   (fn o_hpout (params) (ret u64) (effects) (return (const u64 176)))
   (fn o_hpkey (params) (ret u64) (effects) (return (const u64 288)))
+  (fn o_ver (params) (ret u64) (effects) (return (const u64 320)))
 
   (fn hash_len_kind
     (params (kind u64))
@@ -358,9 +359,24 @@
       iv_h (cast wrap i64 iv_off) hp_h (cast wrap i64 hp_off))))
     (return (and (ne fi (const i32 0)) (and s0 (and s1 (and s2 (and s3 (and s4 (and s5 s6)))))))))
 
-  (fn cipher_init_from_secret
+  (fn cipher_set_version
+    (params (h i64) (ver u64))
+    (ret unit)
+    (effects io alloc)
+    (let w (call b_set_u64 h (call o_ver) ver))
+    (return (const unit)))
+
+  (fn cipher_get_version
+    (params (h i64))
+    (ret u64)
+    (effects io alloc)
+    (let v (call b_get_u64 h (call o_ver)))
+    (if (eq v (const u64 0)) (do (return (call quic_v1))) (do))
+    (return v))
+
+  (fn cipher_init_from_secret_ver
     (params (h i64) (kind u64) (is_tx bool)
-            (secret_h i64) (secret_off u64) (secret_len u64))
+            (secret_h i64) (secret_off u64) (secret_len u64) (ver u64))
     (ret bool)
     (effects io alloc)
     (let md384 (eq kind (call cipher_aes256)))
@@ -368,9 +384,12 @@
     (let keyh (call buf_new (const u64 32)))
     (let ivh (call buf_new (const u64 12)))
     (let hph (call buf_new (const u64 32)))
-    (let k_ok (call hkdf_expand_label md384 secret_h secret_off secret_len "quic key" keyh (const u64 0) kl))
-    (let i_ok (call hkdf_expand_label md384 secret_h secret_off secret_len "quic iv" ivh (const u64 0) (const u64 12)))
-    (let h_ok (call hkdf_expand_label md384 secret_h secret_off secret_len "quic hp" hph (const u64 0) kl))
+    (let lk (if (eq ver (call quic_v2)) "quicv2 key" "quic key"))
+    (let li (if (eq ver (call quic_v2)) "quicv2 iv" "quic iv"))
+    (let lh (if (eq ver (call quic_v2)) "quicv2 hp" "quic hp"))
+    (let k_ok (call hkdf_expand_label md384 secret_h secret_off secret_len lk keyh (const u64 0) kl))
+    (let i_ok (call hkdf_expand_label md384 secret_h secret_off secret_len li ivh (const u64 0) (const u64 12)))
+    (let h_ok (call hkdf_expand_label md384 secret_h secret_off secret_len lh hph (const u64 0) kl))
     (if (not (and k_ok (and i_ok h_ok)))
       (do
         (bytes.free keyh)
@@ -383,12 +402,20 @@
       (do
         (let sl (call b_set_u64 h (call o_sec_len) secret_len))
         (let sp (unsafe (call b_ptr_at secret_h secret_off)))
-        (let sc (unsafe (call b_write_ptr h (call o_secret) sp secret_len))))
+        (let sc (unsafe (call b_write_ptr h (call o_secret) sp secret_len)))
+        (call cipher_set_version h ver))
       (do))
     (bytes.free keyh)
     (bytes.free ivh)
     (bytes.free hph)
     (return ok))
+
+  (fn cipher_init_from_secret
+    (params (h i64) (kind u64) (is_tx bool)
+            (secret_h i64) (secret_off u64) (secret_len u64))
+    (ret bool)
+    (effects io alloc)
+    (return (call cipher_init_from_secret_ver h kind is_tx secret_h secret_off secret_len (call quic_v1))))
 
   (fn cipher_init_from_secret_str
     (params (kind u64) (is_tx bool) (secret string))
@@ -422,12 +449,12 @@
     (call cipher_free h)
     (return (const i64 0)))
 
-  ;; RFC 9001 5.2 Initial secrets for QUIC v1 (SHA-256 / AES-128-GCM).
-  (fn cipher_initial
-    (params (dcid string) (role_is_server bool) (is_tx bool))
+  ;; RFC 9001 5.2 / RFC 9369 3.3.1 Initial secrets (SHA-256 / AES-128-GCM).
+  (fn cipher_initial_ver
+    (params (dcid string) (role_is_server bool) (is_tx bool) (ver u64))
     (ret i64)
     (effects io alloc)
-    (let salt (call buf_from_hex "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"))
+    (let salt (call buf_from_hex (if (eq ver (call quic_v2)) "0dede3def700a6db819381be6e269dcbf9bd2ed9" "38762cf7f55934b34d179ae6a4c80cadccbb7f0a")))
     (let dh (call buf_from_string dcid))
     (let prk (call buf_new (const u64 32)))
     (let e_ok (call hkdf_extract (const bool false) salt (const u64 0) (const u64 20) dh (const u64 0) (str.len dcid) prk (const u64 0)))
@@ -448,13 +475,19 @@
         (return (const i64 0)))
       (do))
     (let c (call cipher_new))
-    (let i_ok (call cipher_init_from_secret c (call cipher_aes128) is_tx sec (const u64 0) (const u64 32)))
+    (let i_ok (call cipher_init_from_secret_ver c (call cipher_aes128) is_tx sec (const u64 0) (const u64 32) ver))
     (bytes.free sec)
     (if i_ok
       (do (return c))
       (do))
     (call cipher_free c)
     (return (const i64 0)))
+
+  (fn cipher_initial
+    (params (dcid string) (role_is_server bool) (is_tx bool))
+    (ret i64)
+    (effects io alloc)
+    (return (call cipher_initial_ver dcid role_is_server is_tx (call quic_v1))))
 
   ;; ---- AEAD packet payload protection (OpenSSL EVP) ----
 
@@ -672,12 +705,16 @@
     (let sl (call b_get_u64 src (call o_sec_len)))
     (let kl (call key_len_kind kind))
     (let is_tx (ne (call b_get_u64 src (call o_tx)) (const u64 0)))
+    (let ver (call cipher_get_version src))
+    (let ku_lbl (if (eq ver (call quic_v2)) "quicv2 ku" "quic ku"))
+    (let key_lbl (if (eq ver (call quic_v2)) "quicv2 key" "quic key"))
+    (let iv_lbl (if (eq ver (call quic_v2)) "quicv2 iv" "quic iv"))
     (let next_sec (call buf_new (const u64 48)))
-    (let ku_ok (call hkdf_expand_label md384 src (call o_secret) sl "quic ku" next_sec (const u64 0) sl))
+    (let ku_ok (call hkdf_expand_label md384 src (call o_secret) sl ku_lbl next_sec (const u64 0) sl))
     (let keyh (call buf_new (const u64 32)))
     (let ivh (call buf_new (const u64 12)))
-    (let k_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl "quic key" keyh (const u64 0) kl))
-    (let i_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl "quic iv" ivh (const u64 0) (const u64 12)))
+    (let k_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl key_lbl keyh (const u64 0) kl))
+    (let i_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl iv_lbl ivh (const u64 0) (const u64 12)))
     (let h (call cipher_new))
     (let ok (const bool false))
     (if (and ku_ok (and k_ok i_ok))
@@ -689,6 +726,7 @@
             (let ss0 (call b_set_u64 h (call o_sec_len) sl))
             (let sp (unsafe (call b_ptr_at next_sec (const u64 0))))
             (let ss1 (unsafe (call b_write_ptr h (call o_secret) sp sl)))
+            (call cipher_set_version h ver)
             (set ok (const bool true)))
           (do (call cipher_free h))))
       (do (call cipher_free h)))
@@ -712,8 +750,12 @@
     (let kind (call cipher_kind h))
     (let md384 (eq kind (call cipher_aes256)))
     (let sl (call b_get_u64 h (call o_sec_len)))
+    (let ver (call cipher_get_version h))
+    (let ku_lbl (if (eq ver (call quic_v2)) "quicv2 ku" "quic ku"))
+    (let key_lbl (if (eq ver (call quic_v2)) "quicv2 key" "quic key"))
+    (let iv_lbl (if (eq ver (call quic_v2)) "quicv2 iv" "quic iv"))
     (let next_sec (call buf_new (const u64 48)))
-    (let ku_ok (call hkdf_expand_label md384 h (call o_secret) sl "quic ku" next_sec (const u64 0) sl))
+    (let ku_ok (call hkdf_expand_label md384 h (call o_secret) sl ku_lbl next_sec (const u64 0) sl))
     (if (not ku_ok)
       (do
         (bytes.free next_sec)
@@ -722,8 +764,8 @@
     (let kl (call key_len_kind kind))
     (let keyh (call buf_new (const u64 32)))
     (let ivh (call buf_new (const u64 12)))
-    (let k_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl "quic key" keyh (const u64 0) kl))
-    (let i_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl "quic iv" ivh (const u64 0) (const u64 12)))
+    (let k_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl key_lbl keyh (const u64 0) kl))
+    (let i_ok (call hkdf_expand_label md384 next_sec (const u64 0) sl iv_lbl ivh (const u64 0) (const u64 12)))
     (let is_tx (ne (call b_get_u64 h (call o_tx)) (const u64 0)))
     (let aptr (unsafe (call.extern anquicossl evp_cipher_ctx_new)))
     (let aead_ctx (unsafe (call ffi_i64_ptr aptr)))
@@ -764,12 +806,12 @@
   ;; ---- Retry integrity tag (RFC 9001 5.8) ----
 
   ;; Computes the 16-byte Retry integrity tag into tag_h (capacity >= 16).
-  (fn retry_tag_into
-    (params (odcid string) (retry_no_tag string) (tag_h i64))
+  (fn retry_tag_into_ver
+    (params (odcid string) (retry_no_tag string) (ver u64) (tag_h i64))
     (ret bool)
     (effects io alloc)
-    (let keyh (call buf_from_hex "be0c690b9f66575a1d766b54e368c84e"))
-    (let nonceh (call buf_from_hex "461599d35d632bf2239825bb"))
+    (let keyh (call buf_from_hex (if (eq ver (call quic_v2)) "8fb4b01b56ac48e260fbcbcead7ccc92" "be0c690b9f66575a1d766b54e368c84e")))
+    (let nonceh (call buf_from_hex (if (eq ver (call quic_v2)) "d86969bc2d7c6d9990efb04a" "461599d35d632bf2239825bb")))
     (let aad (call buf_out (add (const u64 1) (add (str.len odcid) (str.len retry_no_tag)))))
     (let a0 (bytes.append_u8 aad (cast wrap u32 (str.len odcid))))
     (let a1 (bytes.append_str aad odcid))
@@ -800,6 +842,24 @@
     (bytes.free aad)
     (bytes.free scratch)
     (return ok))
+
+  (fn retry_tag_into
+    (params (odcid string) (retry_no_tag string) (tag_h i64))
+    (ret bool)
+    (effects io alloc)
+    (return (call retry_tag_into_ver odcid retry_no_tag (call quic_v1) tag_h)))
+
+  (fn retry_tag_ver
+    (params (odcid string) (retry_no_tag string) (ver u64))
+    (ret string)
+    (effects io alloc)
+    (let tagh (call buf_new (const u64 16)))
+    (let ok (call retry_tag_into_ver odcid retry_no_tag ver tagh))
+    (if ok
+      (do (return (call b_take_string tagh)))
+      (do))
+    (bytes.free tagh)
+    (return ""))
 
   (fn retry_tag
     (params (odcid string) (retry_no_tag string))

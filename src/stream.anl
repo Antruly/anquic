@@ -39,6 +39,12 @@
   (fn s_recv_iv_h (params) (ret u64) (effects) (return (const u64 176)))
   (fn s_recv_iv_n (params) (ret u64) (effects) (return (const u64 184)))
   (fn s_consumed (params) (ret u64) (effects) (return (const u64 192)))
+  (fn s_reset_pending (params) (ret u64) (effects) (return (const u64 208)))
+  (fn s_reset_sent (params) (ret u64) (effects) (return (const u64 216)))
+  (fn s_stop_pending (params) (ret u64) (effects) (return (const u64 224)))
+  (fn s_stop_sent (params) (ret u64) (effects) (return (const u64 232)))
+  (fn s_stop_code (params) (ret u64) (effects) (return (const u64 240)))
+  (fn s_data_blocked (params) (ret u64) (effects) (return (const u64 248)))
 
   (fn slot_stride (params) (ret u64) (effects) (return (const u64 256)))
   (fn max_stream_slots (params) (ret u64) (effects) (return (const u64 32)))

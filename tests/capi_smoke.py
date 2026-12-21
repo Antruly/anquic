@@ -205,6 +205,28 @@ p_conn_pmtu = proto("anq_conn_pmtu", i64, i64)
 p_conn_pmtu_probes = proto("anq_conn_pmtu_probe_count", i64, i64)
 p_conn_set_pacing = proto("anq_conn_set_pacing", i32, i64, i32)
 p_conn_pacing_tok = proto("anq_conn_pacing_tokens", i64, i64)
+p_conn_set_version = proto("anq_conn_set_version", i32, i64, u64)
+p_conn_version = proto("anq_conn_version", i64, i64)
+p_cipher_init_ver = proto("anq_cipher_new_initial_ver", i64, u8p, u64, i32, i32, u64)
+p_cipher_secret_ver = proto("anq_cipher_new_from_secret_ver", i64, u64, i32, u8p, u64, u64)
+p_seal_long_ver = proto("anq_packet_seal_long_ver", i64, i64, u64, u64, u8p, u64, u8p, u64, u8p, u64, u64, u64, u8p, u64, c_void_p, u64)
+p_fb_dgram = proto("anq_fb_datagram", i32, i64, u8p, u64)
+p_conn_dgram_send = proto("anq_conn_dgram_send", i32, i64, u8p, u64)
+p_conn_dgram_pending = proto("anq_conn_dgram_pending", i64, i64)
+p_conn_dgram_recv = proto("anq_conn_dgram_recv_count", i64, i64)
+p_conn_dgram_sent = proto("anq_conn_dgram_send_count", i64, i64)
+p_conn_set_dgmax = proto("anq_conn_set_max_datagram_frame_size", i32, i64, u64)
+p_conn_set_max_idle = proto("anq_conn_set_max_idle_ms", i32, i64, u64)
+p_conn_set_max_udp = proto("anq_conn_set_max_udp_payload_size", i32, i64, u64)
+p_conn_set_init_data = proto("anq_conn_set_initial_max_data", i32, i64, u64)
+p_conn_set_init_sd = proto("anq_conn_set_initial_max_stream_data", i32, i64, i32, u64)
+p_conn_set_init_sts = proto("anq_conn_set_initial_max_streams", i32, i64, i32, u64)
+p_conn_set_ackexp = proto("anq_conn_set_ack_delay_exponent", i32, i64, u64)
+p_conn_set_maxack = proto("anq_conn_set_max_ack_delay", i32, i64, u64)
+p_conn_set_acidl = proto("anq_conn_set_active_connection_id_limit", i32, i64, u64)
+p_conn_reset_stream = proto("anq_conn_reset_stream", i32, i64, u64, u64)
+p_conn_stop_sending = proto("anq_conn_stop_sending", i32, i64, u64, u64)
+p_conn_set_max_streams = proto("anq_conn_set_max_streams", i32, i64, i32, u64)
 
 HEADER_FIELDS = [
     "ok", "err", "is_long", "is_vn", "is_retry", "version", "ptype",
@@ -1381,6 +1403,78 @@ check("capi pacing burst limited", 0 < burst <= 16
       and p_conn_pacing_tok(hc_c) >= 0 and p_conn_expiry(hc_c) > t)
 p_conn_free(hc_c)
 p_conn_free(hs_c)
+
+# ---- 6f. ANQ-4 v2/DATAGRAM/TP config/stream control via C ABI ----
+V2 = 0x6b3343cf
+t = 1000
+hc_v2 = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_v2 = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+check("capi v2 version set",
+      p_conn_set_version(hc_v2, V2) == 0 and p_conn_version(hc_v2) == V2)
+t, errs_v2 = c_handshake(hc_v2, hs_v2, t)
+check("capi v2 handshake", not errs_v2 and p_conn_hs_complete(hs_v2) == 1
+      and p_conn_version(hc_v2) == V2 and p_conn_version(hs_v2) == V2)
+check("capi v2 stream write",
+      p_conn_stream_write(hc_v2, 0, b"v2-capi", 7, 1) == 0)
+c_pump(hc_v2, hs_v2, t)
+vn = p_conn_stream_read(hs_v2, 0, outbuf, 64)
+check("capi v2 stream read", vn == 7 and bytes(outbuf[:7]) == b"v2-capi")
+v2c = p_cipher_init_ver(bytes.fromhex("8394c8f03e515708"), 8, 0, 1, V2)
+check("capi v2 initial cipher", v2c != 0)
+if v2c:
+    sec = bytes.fromhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+    v2raw = p_cipher_secret_ver(0, 1, sec, 32, V2)
+    check("capi v2 secret cipher", v2raw != 0)
+    if v2raw:
+        pkt = (ctypes.c_ubyte * 64)()
+        plb = b"\x01" + b"\x00" * 7
+        n = p_seal_long_ver(v2raw, 0, V2, b"", 0, b"", 0, None, 0, 1, 4, plb, 8, pkt, 64)
+        check("capi v2 seal long", n > 0 and bytes(pkt[1:5]) == bytes.fromhex("6b3343cf"))
+        p_cipher_free(v2raw)
+    p_cipher_free(v2c)
+p_conn_free(hc_v2)
+p_conn_free(hs_v2)
+
+# DATAGRAM + TP config
+t = 1000
+hc_d = p_conn_new_client(t, b"h3", 2, b"", 0, b"", 0, 0)
+hs_d = p_conn_new_server_alpn(t, cert, len(cert), key, len(key), b"h3", 2)
+check("capi tp config",
+      p_conn_set_dgmax(hc_d, 1200) == 0 and p_conn_set_dgmax(hs_d, 1200) == 0
+      and p_conn_set_max_idle(hc_d, 8000) == 0 and p_conn_set_max_udp(hc_d, 1300) == 0
+      and p_conn_set_init_data(hc_d, 200000) == 0
+      and p_conn_set_init_sd(hc_d, 1, 12000) == 0 and p_conn_set_init_sd(hc_d, 0, 3000) == 0
+      and p_conn_set_init_sts(hc_d, 1, 2) == 0 and p_conn_set_init_sts(hs_d, 1, 1) == 0
+      and p_conn_set_ackexp(hc_d, 4) == 0
+      and p_conn_set_maxack(hc_d, 40) == 0 and p_conn_set_acidl(hc_d, 4) == 0)
+t, errs_d = c_handshake(hc_d, hs_d, t)
+check("capi tp config handshake", not errs_d and p_conn_hs_complete(hs_d) == 1)
+check("capi dgram send", p_conn_dgram_send(hc_d, b"dg-capi", 7) == 0
+      and p_conn_dgram_pending(hc_d) > 0)
+c_pump(hc_d, hs_d, t)
+check("capi dgram recv count",
+      p_conn_dgram_sent(hc_d) == 1 and p_conn_dgram_recv(hs_d) == 1)
+ev = (c_uint64 * 4)()
+got_dg = False
+while True:
+    r = p_conn_event_pop(hs_d, ev)
+    if r <= 0:
+        break
+    if ev[0] == 12 and ev[3] == 7:
+        db = (ctypes.c_ubyte * 7)()
+        p_conn_event_data(hs_d, db, 7)
+        got_dg = bytes(db) == b"dg-capi"
+check("capi dgram event payload", got_dg)
+# stream control
+check("capi stream reset/stop",
+      p_conn_reset_stream(hc_d, 0, 7) == 0
+      and p_conn_set_max_streams(hs_d, 1, 3) == 0)
+p_conn_stop_sending(hs_d, 0, 9)
+c_pump(hc_d, hs_d, t)
+check("capi stream control no error",
+      p_conn_error(hc_d) == 0 and p_conn_error(hs_d) == 0)
+p_conn_free(hc_d)
+p_conn_free(hs_d)
 
 print(f"capi_smoke: {checks} checks, {len(failures)} failures")
 print(f"capi_smoke: RFC 9001 vectors A.1-A.5 + 3 cipher suites (AES-128-GCM, "

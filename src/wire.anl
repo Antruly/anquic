@@ -2,7 +2,7 @@
   (module anquic.wire)
 
   (import "const.anl"
-    (only quic_v1 lvl_initial lvl_handshake lvl_app
+    (only quic_v1 quic_v2 lvl_initial lvl_handshake lvl_app
           cipher_aes128
           frame_padding
           err_no_error err_internal err_protocol_violation err_frame_encoding
@@ -34,7 +34,7 @@
           cipher_seal_payload cipher_open_payload retry_tag cipher_kind
           cipher_seal_short8 cipher_seal_long8 cipher_seal_short8_fast
           cipher_seal_long8_init cipher_open_packet_long0
-          cipher_open_packet_short0 hmac_out_len))
+          cipher_open_packet_short0 hmac_out_len retry_tag_ver))
 
   ;; ---- packet header structure ----
 
@@ -182,7 +182,7 @@
           (field dcid dstr) (field scid sstr) (field token ""))))
       (do))
     ;; Unknown version: caller decides (VN response / discard)
-    (if (ne ver (call quic_v1))
+    (if (and (ne ver (call quic_v1)) (ne ver (call quic_v2)))
       (do
         (return (make pkt_hdr
           (field ok (const bool true)) (field err (const u64 0))
@@ -203,7 +203,15 @@
     (if (eq (band first (const u64 64)) (const u64 0))
       (do (return (call hdr_err off end (const u64 4))))
       (do))
-    (let ptype (band (shr first (const u64 4)) (const u64 3)))
+    (let rawtype (band (shr first (const u64 4)) (const u64 3)))
+    (let ptype rawtype)
+    (if (eq ver (call quic_v2))
+      (do
+        (if (eq rawtype (const u64 0)) (do (set ptype (const u64 3))) (do))
+        (if (eq rawtype (const u64 1)) (do (set ptype (const u64 0))) (do))
+        (if (eq rawtype (const u64 2)) (do (set ptype (const u64 1))) (do))
+        (if (eq rawtype (const u64 3)) (do (set ptype (const u64 2))) (do)))
+      (do))
     (if (eq ptype (const u64 3))
       (do
         ;; Retry: token occupies all bytes up to the 16-byte integrity tag
@@ -551,6 +559,23 @@
     (call be_u32_put_buf h (call quic_v1))
     (return (call b_take_string h)))
 
+  (fn vn_build_versions
+    (params (client_dcid string) (client_scid string) (include_v2 bool))
+    (ret string)
+    (effects io alloc)
+    (let h (call buf_out (const u64 64)))
+    (let a0 (bytes.append_u8 h (const u32 128)))
+    (call be_u32_put_buf h (const u64 0))
+    (let a1 (bytes.append_u8 h (cast wrap u32 (str.len client_scid))))
+    (let a2 (bytes.append_str h client_scid))
+    (let a3 (bytes.append_u8 h (cast wrap u32 (str.len client_dcid))))
+    (let a4 (bytes.append_str h client_dcid))
+    (call be_u32_put_buf h (call quic_v1))
+    (if include_v2
+      (do (call be_u32_put_buf h (call quic_v2)))
+      (do))
+    (return (call b_take_string h)))
+
   (fn vn_contains_version
     (params (s string) (off u64) (end u64) (ver u64))
     (ret bool)
@@ -573,22 +598,28 @@
         (set p (add p (const u64 4)))))
     (return (const bool false)))
 
-  (fn retry_build_ex
-    (params (first u8) (scid string) (dcid string) (token string) (odcid string))
+  (fn retry_build_ex_v
+    (params (first u8) (version u64) (scid string) (dcid string) (token string) (odcid string))
     (ret string)
     (effects io alloc)
     (let h (call buf_out (const u64 256)))
     (let a0 (bytes.append_u8 h (cast wrap u32 first)))
-    (call be_u32_put_buf h (call quic_v1))
+    (call be_u32_put_buf h version)
     (let a1 (bytes.append_u8 h (cast wrap u32 (str.len dcid))))
     (let a2 (bytes.append_str h dcid))
     (let a3 (bytes.append_u8 h (cast wrap u32 (str.len scid))))
     (let a4 (bytes.append_str h scid))
     (let a5 (bytes.append_str h token))
     (let no_tag (call b_slice_to_string h (const u64 0) (bytes.len h)))
-    (let tag (call retry_tag odcid no_tag))
+    (let tag (call retry_tag_ver odcid no_tag version))
     (let a6 (bytes.append_str h tag))
     (return (call b_take_string h)))
+
+  (fn retry_build_ex
+    (params (first u8) (scid string) (dcid string) (token string) (odcid string))
+    (ret string)
+    (effects io alloc)
+    (return (call retry_build_ex_v first (call quic_v1) scid dcid token odcid)))
 
   (fn retry_build
     (params (scid string) (dcid string) (token string) (odcid string))
@@ -596,18 +627,27 @@
     (effects io alloc)
     (return (call retry_build_ex (const u8 240) scid dcid token odcid)))
 
-  (fn retry_verify
-    (params (s string) (hdr pkt_hdr) (odcid string))
+  (fn retry_verify_ver
+    (params (s string) (hdr pkt_hdr) (odcid string) (version u64))
     (ret bool)
     (effects io alloc)
     (if (not (and (get hdr ok) (get hdr is_retry)))
       (do (return (const bool false)))
       (do))
+    (if (ne (get hdr version) version)
+      (do (return (const bool false)))
+      (do))
     (let tagoff (get hdr retry_tag_off))
     (let no_tag (str.slice s (get hdr start) (sub tagoff (get hdr start))))
     (let got (str.slice s tagoff (const u64 16)))
-    (let want (call retry_tag odcid no_tag))
+    (let want (call retry_tag_ver odcid no_tag version))
     (return (str.eq got want)))
+
+  (fn retry_verify
+    (params (s string) (hdr pkt_hdr) (odcid string))
+    (ret bool)
+    (effects io alloc)
+    (return (call retry_verify_ver s hdr odcid (call quic_v1))))
 
   (fn reset_build
     (params (token string) (total_len u64))
@@ -1076,11 +1116,30 @@
       (do))
     (return (const unit)))
 
-  (fn tp_encode_local
+  (type struct local_tp
+    (field max_idle_timeout u64)
+    (field max_udp_payload u64)
+    (field initial_max_data u64)
+    (field initial_max_stream_data_bidi_local u64)
+    (field initial_max_stream_data_bidi_remote u64)
+    (field initial_max_stream_data_uni u64)
+    (field initial_max_streams_bidi u64)
+    (field initial_max_streams_uni u64)
+    (field ack_delay_exponent u64)
+    (field max_ack_delay u64)
+    (field active_connection_id_limit u64)
+    (field disable_active_migration bool)
+    (field max_datagram_frame_size u64)
+    (field preferred_raw string)
+    (field has_version_info bool)
+    (field chosen_version u64)
+    (field available_versions string))
+
+  (fn tp_encode_local_cfg
     (params (h i64) (is_server bool) (odcid string) (scid string)
-            (retry_scid string) (reset_token string) (max_idle_ms u64))
+            (retry_scid string) (reset_token string) (cfg local_tp))
     (ret unit)
-    (effects alloc)
+    (effects io alloc)
     (if is_server
       (do
         (call tp_put_bytes h (call tp_orig_dcid) odcid)
@@ -1091,20 +1150,67 @@
           (do (call tp_put_bytes h (call tp_retry_scid) retry_scid))
           (do)))
       (do))
-    (if (gt max_idle_ms (const u64 0))
-      (do (call tp_put_int h (call tp_max_idle_timeout) max_idle_ms))
+    (let mid (get cfg max_idle_timeout))
+    (if (gt mid (const u64 0))
+      (do (call tp_put_int h (call tp_max_idle_timeout) mid))
       (do))
-    (call tp_put_int h (call tp_max_udp_payload_size) (call max_udp_payload))
-    (call tp_put_int h (call tp_initial_max_data) (call init_max_data))
-    (call tp_put_int h (call tp_initial_max_stream_data_bidi_local) (call init_max_stream_data_bidi))
-    (call tp_put_int h (call tp_initial_max_stream_data_bidi_remote) (call init_max_stream_data_bidi))
-    (call tp_put_int h (call tp_initial_max_stream_data_uni) (call init_max_stream_data_uni))
-    (call tp_put_int h (call tp_initial_max_streams_bidi) (call init_max_streams_bidi))
-    (call tp_put_int h (call tp_initial_max_streams_uni) (call init_max_streams_uni))
-    (call tp_put_int h (call tp_ack_delay_exponent) (call default_ack_delay_exp))
-    (call tp_put_int h (call tp_max_ack_delay) (call default_max_ack_delay_ms))
-    (call tp_put_int h (call tp_active_connection_id_limit) (const u64 8))
+    (call tp_put_int h (call tp_max_udp_payload_size) (get cfg max_udp_payload))
+    (call tp_put_int h (call tp_initial_max_data) (get cfg initial_max_data))
+    (call tp_put_int h (call tp_initial_max_stream_data_bidi_local) (get cfg initial_max_stream_data_bidi_local))
+    (call tp_put_int h (call tp_initial_max_stream_data_bidi_remote) (get cfg initial_max_stream_data_bidi_remote))
+    (call tp_put_int h (call tp_initial_max_stream_data_uni) (get cfg initial_max_stream_data_uni))
+    (call tp_put_int h (call tp_initial_max_streams_bidi) (get cfg initial_max_streams_bidi))
+    (call tp_put_int h (call tp_initial_max_streams_uni) (get cfg initial_max_streams_uni))
+    (call tp_put_int h (call tp_ack_delay_exponent) (get cfg ack_delay_exponent))
+    (call tp_put_int h (call tp_max_ack_delay) (get cfg max_ack_delay))
+    (call tp_put_int h (call tp_active_connection_id_limit) (get cfg active_connection_id_limit))
+    (if (get cfg disable_active_migration)
+      (do (call tp_put_empty h (call tp_disable_active_migration)))
+      (do))
+    (let mdp (get cfg max_datagram_frame_size))
+    (if (gt mdp (const u64 0))
+      (do (call tp_put_int h (call tp_max_datagram_frame_size) mdp))
+      (do))
+    (let praw (get cfg preferred_raw))
+    (if (and is_server (gt (str.len praw) (const u64 0)))
+      (do (call tp_put_bytes h (call tp_preferred_address) praw))
+      (do))
+    (if (get cfg has_version_info)
+      (do
+        (let vh (call buf_out (const u64 64)))
+        (call be_u32_put_buf vh (get cfg chosen_version))
+        (let a1 (bytes.append_str vh (get cfg available_versions)))
+        (let vval (call b_take_string vh))
+        (call tp_put_bytes h (call tp_version_information) vval))
+      (do))
     (call tp_put_bytes h (call tp_initial_scid) scid)
+    (drop cfg)
+    (return (const unit)))
+
+  (fn tp_encode_local
+    (params (h i64) (is_server bool) (odcid string) (scid string)
+            (retry_scid string) (reset_token string) (max_idle_ms u64))
+    (ret unit)
+    (effects io alloc)
+    (let cfg (make local_tp
+      (field max_idle_timeout max_idle_ms)
+      (field max_udp_payload (call max_udp_payload))
+      (field initial_max_data (call init_max_data))
+      (field initial_max_stream_data_bidi_local (call init_max_stream_data_bidi))
+      (field initial_max_stream_data_bidi_remote (call init_max_stream_data_bidi))
+      (field initial_max_stream_data_uni (call init_max_stream_data_uni))
+      (field initial_max_streams_bidi (call init_max_streams_bidi))
+      (field initial_max_streams_uni (call init_max_streams_uni))
+      (field ack_delay_exponent (call default_ack_delay_exp))
+      (field max_ack_delay (call default_max_ack_delay_ms))
+      (field active_connection_id_limit (const u64 8))
+      (field disable_active_migration (const bool false))
+      (field max_datagram_frame_size (const u64 0))
+      (field preferred_raw "")
+      (field has_version_info (const bool false))
+      (field chosen_version (const u64 1))
+      (field available_versions "")))
+    (call tp_encode_local_cfg h is_server odcid scid retry_scid reset_token cfg)
     (return (const unit)))
 
   ;; ---- Retry tokens and stateless reset token derivation ----
@@ -1364,26 +1470,28 @@
     (effects io alloc)
     (return (call cipher_hp_protect cipher_h out_h (const u64 0) pn_off pn_len long total)))
 
-  (fn seal_long
+  (fn seal_long_ver
     (inline)
-    (params (out_h i64) (ptype u64) (dcid string) (scid string) (token string)
+    (params (out_h i64) (ptype u64) (version u64) (dcid string) (scid string) (token string)
             (pn u64) (pn_len u64) (payload_h i64) (payload_off u64) (payload_len u64)
             (cipher_h i64))
     (ret u64)
     (effects io alloc)
-    (if (and (eq (str.len dcid) (const u64 8))
+    (if (and (eq version (call quic_v1))
+          (and (eq (str.len dcid) (const u64 8))
           (and (eq (str.len scid) (const u64 0))
             (and (eq (str.len token) (const u64 0))
               (and (or (eq ptype (const u64 0)) (eq ptype (const u64 2)))
                 (and (ne payload_h out_h)
-                  (and (ge pn_len (const u64 1)) (le pn_len (const u64 4))))))))
+                  (and (ge pn_len (const u64 1)) (le pn_len (const u64 4)))))))))
       (do
         (let fdw (str.load_u64_le_unchecked dcid (const u64 0)))
         (if (and (eq ptype (const u64 0))
-              (and (eq pn_len (const u64 4))
-                (and (eq payload_off (const u64 0))
-                  (and (ge payload_len (const u64 44))
-                       (le payload_len (const u64 16363))))))
+              (and (eq version (call quic_v1))
+                (and (eq pn_len (const u64 4))
+                  (and (eq payload_off (const u64 0))
+                    (and (ge payload_len (const u64 44))
+                         (le payload_len (const u64 16363)))))))
           (do
             (let ff (call cipher_seal_long8_init cipher_h pn out_h fdw payload_h payload_len))
             (if (ne ff (const u64 0))
@@ -1398,9 +1506,17 @@
     (if (or (lt pn_len (const u64 1)) (or (gt pn_len (const u64 4)) (gt (str.len dcid) (const u64 20))))
       (do (return (const u64 0)))
       (do))
-    (let first (bor (bor (const u64 192) (shl ptype (const u64 4))) (sub pn_len (const u64 1))))
+    (let rawt ptype)
+    (if (eq version (call quic_v2))
+      (do
+        (if (eq ptype (const u64 0)) (do (set rawt (const u64 1))) (do))
+        (if (eq ptype (const u64 1)) (do (set rawt (const u64 2))) (do))
+        (if (eq ptype (const u64 2)) (do (set rawt (const u64 3))) (do))
+        (if (eq ptype (const u64 3)) (do (set rawt (const u64 0))) (do)))
+      (do))
+    (let first (bor (bor (const u64 192) (shl rawt (const u64 4))) (sub pn_len (const u64 1))))
     (let a0 (bytes.append_u8 out_h (cast wrap u32 first)))
-    (call be_u32_put_buf out_h (call quic_v1))
+    (call be_u32_put_buf out_h version)
     (let a1 (bytes.append_u8 out_h (cast wrap u32 (str.len dcid))))
     (let a2 (bytes.append_str out_h dcid))
     (let a3 (bytes.append_u8 out_h (cast wrap u32 (str.len scid))))
@@ -1421,6 +1537,16 @@
       (do (return (const u64 0)))
       (do))
     (return total))
+
+  (fn seal_long
+    (inline)
+    (params (out_h i64) (ptype u64) (dcid string) (scid string) (token string)
+            (pn u64) (pn_len u64) (payload_h i64) (payload_off u64) (payload_len u64)
+            (cipher_h i64))
+    (ret u64)
+    (effects io alloc)
+    (return (call seal_long_ver out_h ptype (call quic_v1) dcid scid token pn pn_len
+              payload_h payload_off payload_len cipher_h)))
 
   (fn seal_short
     (inline)

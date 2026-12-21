@@ -1,16 +1,16 @@
 (anl 1
   (module anquic.tests.vectors)
 
-  (import "../src/const.anl" (only cipher_aes128 cipher_aes256 cipher_chacha20))
+  (import "../src/const.anl" (only cipher_aes128 cipher_aes256 cipher_chacha20 quic_v2))
   (import "../src/util.anl"
     (only buf_new buf_out buf_from_string buf_from_hex buf_from_hex_padded
           b_take_string b_slice_to_string b_len b_set_len b_get_u64 b_get_u8 b_set_u8
           hex_encode_buf hex_encode_str rd_u8 varint_get b_ptr_at))
   (import "../src/aead.anl"
-    (only cipher_initial cipher_init_raw_key_iv_hp cipher_free cipher_init_from_secret cipher_init_from_secret_str
-          cipher_is_ready hkdf_extract hkdf_expand_label_str cipher_update_inplace))
+    (only cipher_initial cipher_initial_ver cipher_init_raw_key_iv_hp cipher_free cipher_init_from_secret cipher_init_from_secret_str
+          cipher_is_ready hkdf_extract hkdf_expand_label_str cipher_update_inplace retry_tag_ver))
   (import "../src/wire.anl"
-    (only pkt_parse_long pkt_parse_short pkt_open_buf pkt_open_str seal_long seal_short
+    (only pkt_parse_long pkt_parse_short pkt_open_buf pkt_open_str seal_long seal_long_ver seal_short
           retry_build_ex retry_verify vn_build vn_contains_version
           pkt_hdr pkt_open_res))
 
@@ -196,6 +196,73 @@
     (let cu (call cipher_update_inplace c5b))
     (call chk "A.5 key update succeeds" (call cipher_is_ready c5b))
     (call cipher_free c5b)
+    ;; RFC 9369 Appendix A (QUIC v2) key schedule, Retry tag and ChaCha20 packet
+    (let v2salt (call buf_from_hex "0dede3def700a6db819381be6e269dcbf9bd2ed9"))
+    (let v2dcidh (call buf_from_string dcid))
+    (let v2prk (call buf_new (const u64 32)))
+    (let v2eok (call hkdf_extract (const bool false) v2salt (const u64 0) (const u64 20) v2dcidh (const u64 0) (const u64 8) v2prk (const u64 0)))
+    (let v2prkhx (call hex_encode_buf v2prk (const u64 0) (const u64 32)))
+    (call chk "A.v2 initial_secret"
+      (and v2eok (str.eq v2prkhx "2062e8b3cd8d52092614b8071d0aa1fb7c2e3ac193f78b280e72d8f5751f6aba")))
+    (let v2prkraw (call b_slice_to_string v2prk (const u64 0) (const u64 32)))
+    (let v2csec (call hkdf_expand_label_str v2prkraw "client in" (const u64 32) (const bool false)))
+    (call chk "A.v2 client initial secret"
+      (str.eq (call hex_encode_str v2csec) "14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b"))
+    (call chk "A.v2 client key"
+      (str.eq (call hex_encode_str (call hkdf_expand_label_str v2csec "quicv2 key" (const u64 16) (const bool false))) "8b1a0bc121284290a29e0971b5cd045d"))
+    (call chk "A.v2 client iv"
+      (str.eq (call hex_encode_str (call hkdf_expand_label_str v2csec "quicv2 iv" (const u64 12) (const bool false))) "91f73e2351d8fa91660e909f"))
+    (call chk "A.v2 client hp"
+      (str.eq (call hex_encode_str (call hkdf_expand_label_str v2csec "quicv2 hp" (const u64 16) (const bool false))) "45b95e15235d6f45a6b19cbcb0294ba9"))
+    (let v2ssec (call hkdf_expand_label_str v2prkraw "server in" (const u64 32) (const bool false)))
+    (call chk "A.v2 server initial secret"
+      (str.eq (call hex_encode_str v2ssec) "0263db1782731bf4588e7e4d93b7463907cb8cd8200b5da55a8bd488eafc37c1"))
+    (call chk "A.v2 server key"
+      (str.eq (call hex_encode_str (call hkdf_expand_label_str v2ssec "quicv2 key" (const u64 16) (const bool false))) "82db637861d55e1d011f19ea71d5d2a7"))
+    (let v2nt (call b_take_string (call buf_from_hex "cf6b3343cf0008f067a5502a4262b5746f6b656e")))
+    (call chk "A.v2 retry tag"
+      (str.eq (call hex_encode_str (call retry_tag_ver dcid v2nt (call quic_v2)))
+              "c8646ce8bfe33952d955543665dcc7b6"))
+    (let v2rx (call cipher_initial_ver dcid (const bool true) (const bool false) (call quic_v2)))
+    (let v2tx (call cipher_initial_ver dcid (const bool false) (const bool true) (call quic_v2)))
+    (call chk "A.v2 initial ciphers" (and (call cipher_is_ready v2rx) (call cipher_is_ready v2tx)))
+    (let v2pl (call buf_from_string (str.repeat "Q" (const u64 40))))
+    (let v2out (call buf_out (const u64 128)))
+    (let v2n (call seal_long_ver v2out (const u64 0) (call quic_v2) dcid "" "" (const u64 7) (const u64 2) v2pl (const u64 0) (const u64 40) v2tx))
+    (let v2raw (call b_slice_to_string v2out (const u64 0) v2n))
+    (let v2hdr (call pkt_parse_long v2raw (const u64 0) v2n))
+    (call chk "A.v2 long header parse"
+      (and (get v2hdr ok)
+           (and (get v2hdr is_long)
+                (and (eq (get v2hdr version) (call quic_v2))
+                     (eq (get v2hdr ptype) (const u64 0))))))
+    (let v2op (call pkt_open_str v2raw (const u64 0) v2n (call pkt_parse_long v2raw (const u64 0) v2n) v2rx (const u64 0) (const bool false)))
+    (call chk "A.v2 seal/open roundtrip"
+      (and (get v2op ok)
+           (and (eq (get v2op pn) (const u64 7))
+                (str.eq (get v2op plaintext) (str.repeat "Q" (const u64 40))))))
+    (drop v2op)
+    (drop v2hdr)
+    (call cipher_free v2rx)
+    (call cipher_free v2tx)
+    ;; RFC 9369 A.5 ChaCha20-Poly1305 short header with quicv2 labels
+    (let v2sraw (call b_take_string (call buf_from_hex "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")))
+    (let v2k (call hkdf_expand_label_str v2sraw "quicv2 key" (const u64 32) (const bool false)))
+    (let v2i (call hkdf_expand_label_str v2sraw "quicv2 iv" (const u64 12) (const bool false)))
+    (let v2hp (call hkdf_expand_label_str v2sraw "quicv2 hp" (const u64 32) (const bool false)))
+    (call chk "A.v2 chacha key"
+      (str.eq (call hex_encode_str v2k) "3bfcddd72bcf02541d7fa0dd1f5f9eeea817e09a6963a0e6c7df0f9a1bab90f2"))
+    (let v2ca (call buf_from_hex "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"))
+    (let v2caraw (call b_slice_to_string v2ca (const u64 0) (const u64 21)))
+    (let v2crx (call cipher_init_raw_key_iv_hp (call cipher_chacha20) (const bool false) v2k v2i v2hp))
+    (let v2ch (call pkt_parse_short v2caraw (const u64 0) (const u64 21) (const u64 0)))
+    (let v2cop (call pkt_open_str v2caraw (const u64 0) (const u64 21) v2ch v2crx (const u64 654360563) (const bool true)))
+    (call chk "A.v2 chacha short packet"
+      (and (get v2cop ok)
+           (and (eq (get v2cop pn) (const u64 654360564))
+                (str.eq (call hex_encode_str (get v2cop plaintext)) "01"))))
+    (drop v2cop)
+    (call cipher_free v2crx)
     (call t_one_cipher "AES-128-GCM" (call cipher_aes128) (const u64 32))
     (call t_one_cipher "AES-256-GCM" (call cipher_aes256) (const u64 48))
     (call t_one_cipher "ChaCha20-Poly1305" (call cipher_chacha20) (const u64 32))

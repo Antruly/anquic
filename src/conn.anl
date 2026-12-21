@@ -2,15 +2,17 @@
   (module anquic.conn)
 
   (import "const.anl"
-    (only quic_v1 lvl_initial lvl_handshake lvl_app cipher_aes128 cipher_aes256 cipher_chacha20
+    (only quic_v1 quic_v2 lvl_initial lvl_handshake lvl_app cipher_aes128 cipher_aes256 cipher_chacha20
           tls_aes128_gcm_sha256 tls_aes256_gcm_sha384 tls_chacha20_poly1305
           err_no_error err_internal err_flow_control err_stream_limit err_stream_state
           err_final_size err_frame_encoding err_transport_parameter err_connection_id_limit
           err_protocol_violation err_invalid_token err_crypto_buffer_exceeded
           err_key_update err_aead_limit_reached err_crypto_base err_too_many_ack_ranges
+          err_version_negotiation
           max_crypto_buffer max_stream_buffer max_ack_ranges max_datagram_size
           init_rtt_us granularity_us packet_threshold
-          frame_padding frame_ping tp_disable_active_migration))
+          frame_padding frame_ping tp_disable_active_migration
+          frame_datagram frame_datagram_len))
   (import "util.anl"
     (only buf_new buf_out buf_from_string buf_from_hex buf_from_hex_padded buf_cstr
           b_len b_set_len b_reserve b_append_u8 b_append_str b_ptr_at b_zero
@@ -21,15 +23,16 @@
           hex_encode_str hex_encode_buf min_u64 max_u64 div_floor_u64 rem_u64
           ffi_null ffi_ptr_i64 ffi_i64_ptr))
   (import "aead.anl"
-    (only cipher_new cipher_free cipher_init_from_secret cipher_initial
+    (only cipher_new cipher_free cipher_init_from_secret cipher_init_from_secret_ver
+          cipher_initial cipher_initial_ver
           cipher_seal_payload cipher_open_payload cipher_update_inplace cipher_is_ready
           cipher_set_hp_owns cipher_kind cipher_hp_mask o_secret o_sec_len cipher_clone_next))
   (import "wire.anl"
-    (only pkt_parse pkt_parse_meta pkt_open_buf pkt_open_basic seal_long seal_short unprotect_header decode_pn
-          put_pn_buf pn_encode_len vn_build vn_contains_version
-          retry_build retry_verify reset_build reset_token_eq
+    (only pkt_parse pkt_parse_meta pkt_open_buf pkt_open_basic seal_long seal_long_ver seal_short unprotect_header decode_pn
+          put_pn_buf pn_encode_len vn_build vn_build_versions vn_contains_version
+          retry_build retry_build_ex_v retry_verify retry_verify_ver reset_build reset_token_eq
           retry_token_build retry_token_verify retry_token_res reset_token_derive
-          tp_decode tp_encode_local tp_default tp_put_int tp_put_bytes tp_put_preferred tp_put_empty
+          tp_decode tp_encode_local tp_encode_local_cfg local_tp tp_default tp_put_int tp_put_bytes tp_put_preferred tp_put_empty
           pkt_hdr pkt_open_res pkt_open_fail peer_params tp_result))
   (import "frame.anl"
     (only frame_parse frame_allowed frame_ack_eliciting
@@ -40,7 +43,7 @@
           frame_put_data_blocked frame_put_stream_data_blocked frame_put_streams_blocked
           frame_put_new_connection_id frame_put_retire_connection_id
           frame_put_path_challenge frame_put_path_response frame_put_connection_close
-          frame_put_handshake_done frame_info))
+          frame_put_handshake_done frame_put_datagram frame_info))
   (import "tls.anl"
     (only tls_setup_client tls_setup_server tls_free_bridge tls_bind_rx tls_rx_consumed
           tls_drive tls_ev_count tls_ev_kind tls_ev_level tls_ev_dir tls_ev_code tls_ev_len
@@ -56,7 +59,8 @@
           s_send_fin_q s_send_fin_sent s_send_fin_acked s_send_reset s_send_reset_code
           s_recv_h s_recv_len s_recv_contig s_recv_read s_recv_max s_recv_fin
           s_recv_fin_off s_recv_reset s_recv_reset_code s_recv_max_off s_recv_iv_h
-          s_recv_iv_n s_consumed slot_stride))
+          s_recv_iv_n s_consumed s_reset_pending s_reset_sent s_stop_pending
+          s_stop_sent s_stop_code s_data_blocked slot_stride))
 
   (type struct conn_config
     (field role u64)
@@ -533,8 +537,9 @@
     (ret bool)
     (effects io alloc)
     (let is_srv (eq (call conn_role h) (const u64 1)))
-    (let ctx (call cipher_initial odcid is_srv (const bool true)))
-    (let crx (call cipher_initial odcid is_srv (const bool false)))
+    (let cver (call b_get_u64 h (const u64 2008)))
+    (let ctx (call cipher_initial_ver odcid is_srv (const bool true) cver))
+    (let crx (call cipher_initial_ver odcid is_srv (const bool false) cver))
     (if (or (eq ctx (const i64 0)) (eq crx (const i64 0)))
       (do
         (if (ne ctx (const i64 0)) (do (call cipher_free ctx)) (do))
@@ -563,7 +568,8 @@
     (let cp (call tls_ev_copy bi idx tmp (const u64 0)))
     (let kind (call conn_tls_cipher_kind bi))
     (let c (call cipher_new))
-    (let ok (call cipher_init_from_secret c kind (eq dir (const u64 1)) tmp (const u64 0) slen))
+    (let cver (call b_get_u64 h (const u64 2008)))
+    (let ok (call cipher_init_from_secret_ver c kind (eq dir (const u64 1)) tmp (const u64 0) slen cver))
     (bytes.free tmp)
     (if (not ok)
       (do
@@ -621,6 +627,16 @@
     (let pavail (get p available_versions))
     (drop p)
     (let role (call conn_role h))
+    (let cver_p (call b_get_u64 h (const u64 2008)))
+    (if (eq role (const u64 0))
+      (do
+        (if phasv
+          (do (if (ne pchosen cver_p) (do (return (call err_version_negotiation))) (do)))
+          (do (if (eq cver_p (call quic_v2)) (do (return (call err_version_negotiation))) (do)))))
+      (do
+        (if (and phasv (ne pchosen cver_p))
+          (do (return (call err_version_negotiation)))
+          (do))))
     (if (not phasisc)
       (do (return (call err_transport_parameter)))
       (do))
@@ -857,7 +873,11 @@
                  (bytes.as_string tkh (const u64 0) tkl) ""))
     (let verify (ne (call b_get_u64 h (const u64 8)) (const u64 0)))
     (let ltp (call b_get_i64 h (const u64 136)))
-    (let tplen (call b_get_u64 h (const u64 144)))
+    (let lcid_c (call conn_load_cid h (const u64 1408) (const u64 1416)))
+    (let mid_c (call b_get_u64 h (const u64 96)))
+    (call conn_build_local_tp h ltp (const bool false) "" lcid_c "" "" mid_c)
+    (let tplen (bytes.len ltp))
+    (let wlp (call b_set_u64 h (const u64 144) tplen))
     (let bi (call tls_setup_client sni alpn caf verify ltp tplen sess_s early tk_s))
     (if (eq bi (const i64 0))
       (do (return (call err_internal)))
@@ -1989,6 +2009,7 @@
     (let tbl (call b_get_i64 h (const u64 1096)))
     (let w0 (call b_set_u64 tbl (add slot (call s_send_reset)) (const u64 1)))
     (let w1 (call b_set_u64 tbl (add slot (call s_send_reset_code)) code))
+    (let w2 (call b_set_u64 tbl (add slot (call s_reset_pending)) (const u64 1)))
     (call conn_ev_push0 h (const u64 7) code sid)
     (return (const u64 0)))
 
@@ -2001,6 +2022,13 @@
     (let w1 (call b_set_u64 h (const u64 56) code))
     (let w2 (call b_set_u64 h (const u64 64) (select is_app (const u64 1) (const u64 0))))
     (let w3 (call b_set_u64 h (const u64 72) (const u64 0)))
+    (let wnr (call b_set_u64 h (const u64 2032) (const u64 0)))
+    (if (eq (call b_get_u64 h (const u64 80)) (const u64 0))
+      (do
+        (let dur (call conn_pto_duration h (const u64 2)))
+        (let hold (call max_u64 (mul dur (const u64 3)) (const u64 1000000)))
+        (let wd (call b_set_u64 h (const u64 80) (add now hold))))
+      (do))
     (call conn_ev_push0 h (const u64 5) code (const u64 0))
     (return (const unit)))
 
@@ -2221,6 +2249,30 @@
     (let need25 (call b_set_u64 h (const u64 3616) (const u64 1)))
     (return (const u64 0)))
 
+  (fn conn_on_datagram
+    (params (h i64) (ftype u64) (fi frame_info) (src_h i64) (pt_base u64))
+    (ret u64)
+    (effects io alloc)
+    (let dlen (get fi length))
+    (let doff (get fi data_off))
+    (drop fi)
+    (let lmax (call b_get_u64 h (const u64 3840)))
+    (if (eq lmax (const u64 0))
+      (do (return (call err_protocol_violation)))
+      (do))
+    (let tot (add dlen (const u64 1)))
+    (if (eq ftype (call frame_datagram_len))
+      (do (set tot (add tot (call varint_len dlen))))
+      (do))
+    (if (gt tot lmax)
+      (do (return (call err_protocol_violation)))
+      (do))
+    (call conn_ev_push h (const u64 12) (const u64 0) (const u64 0)
+            src_h (add pt_base doff) dlen)
+    (let rc (call b_get_u64 h (const u64 4552)))
+    (let wrc (call b_set_u64 h (const u64 4552) (add rc (const u64 1))))
+    (return (const u64 0)))
+
   (fn conn_handle_frame
     (params (h i64) (lvl u64) (pkt_kind u64) (fi frame_info) (pt string)
             (src_h i64) (pt_base u64) (now u64))
@@ -2429,6 +2481,9 @@
         (call conn_ev_push0 h (const u64 10) (const u64 0) (const u64 0))
         (return (const u64 0)))
       (do))
+    (if (or (eq ftype (call frame_datagram)) (eq ftype (call frame_datagram_len)))
+      (do (return (call conn_on_datagram h ftype fi src_h pt_base)))
+      (do))
     (drop fi)
     (return (const u64 0)))
 
@@ -2490,6 +2545,47 @@
       (do (let sl (call b_set_len out_h n)) (return n))
       (do (return (const u64 0)))))
 
+  (fn conn_build_local_tp
+    (params (h i64) (out_h i64) (is_server bool) (odcid string) (scid string)
+            (retry_scid string) (reset_token string) (max_idle_ms u64))
+    (ret unit)
+    (effects io alloc)
+    (let tr (bytes.truncate out_h (const u64 0)))
+    (let cver (call b_get_u64 h (const u64 2008)))
+    (let avh (call buf_out (const u64 16)))
+    (if is_server
+      (do
+        (call be_u32_put_buf avh (call quic_v1))
+        (call be_u32_put_buf avh (call quic_v2)))
+      (do (call be_u32_put_buf avh cver)))
+    (let avs (call b_take_string avh))
+    (let prow "")
+    (let pfl (call b_get_i64 h (const u64 3688)))
+    (let pflen (call b_get_u64 h (const u64 3696)))
+    (if (and is_server (and (ne pfl (const i64 0)) (gt pflen (const u64 0))))
+      (do (set prow (bytes.as_string pfl (const u64 0) pflen)))
+      (do))
+    (let cfg (make local_tp
+      (field max_idle_timeout max_idle_ms)
+      (field max_udp_payload (call b_get_u64 h (const u64 3800)))
+      (field initial_max_data (call b_get_u64 h (const u64 1024)))
+      (field initial_max_stream_data_bidi_local (call b_get_u64 h (const u64 1048)))
+      (field initial_max_stream_data_bidi_remote (call b_get_u64 h (const u64 1048)))
+      (field initial_max_stream_data_uni (call b_get_u64 h (const u64 1056)))
+      (field initial_max_streams_bidi (call b_get_u64 h (const u64 1064)))
+      (field initial_max_streams_uni (call b_get_u64 h (const u64 1072)))
+      (field ack_delay_exponent (call b_get_u64 h (const u64 3808)))
+      (field max_ack_delay (call b_get_u64 h (const u64 3816)))
+      (field active_connection_id_limit (call b_get_u64 h (const u64 3832)))
+      (field disable_active_migration (ne (call b_get_u64 h (const u64 3824)) (const u64 0)))
+      (field max_datagram_frame_size (call b_get_u64 h (const u64 3840)))
+      (field preferred_raw prow)
+      (field has_version_info (const bool true))
+      (field chosen_version cver)
+      (field available_versions avs)))
+    (call tp_encode_local_cfg out_h is_server odcid scid retry_scid reset_token cfg)
+    (return (const unit)))
+
   (fn conn_server_init_ex
     (params (h i64) (odcid string) (pcid string) (retry_scid string) (now u64))
     (ret u64)
@@ -2516,17 +2612,7 @@
       ""))
     (let rtok (call b_as_string h (const u64 1544) (const u64 16)))
     (let mid (call b_get_u64 h (const u64 96)))
-    (call tp_encode_local tp (const bool true) odcid lcid retry_scid rtok mid)
-    (if (ne (call b_get_u64 h (const u64 3824)) (const u64 0))
-      (do (call tp_put_empty tp (call tp_disable_active_migration)))
-      (do))
-    (let pfl (call b_get_i64 h (const u64 3688)))
-    (let pflen (call b_get_u64 h (const u64 3696)))
-    (if (and (ne pfl (const i64 0)) (gt pflen (const u64 0)))
-      (do
-        (let pfraw (bytes.as_string pfl (const u64 0) pflen))
-        (call tp_put_preferred tp pfraw))
-      (do))
+    (call conn_build_local_tp h tp (const bool true) odcid lcid retry_scid rtok mid)
     (let tplen (bytes.len tp))
     (let wl (call b_set_u64 h (const u64 144) tplen))
     (let cert_bh (call b_get_i64 h (const u64 1720)))
@@ -2618,6 +2704,11 @@
     (let br (call b_set_u64 h (const u64 6360) (const u64 0)))
     (let bs (call b_set_u64 h (const u64 6368) (const u64 0)))
     (let bt (call b_set_u64 h (const u64 6392) (const u64 0)))
+    (let bu (call b_set_u64 h (const u64 4512) (const u64 256)))
+    (let bv (call b_set_u64 h (const u64 4520) (const u64 16)))
+    (let bw (call b_set_u64 h (const u64 6400) (const u64 0)))
+    (let bx (call b_set_u64 h (const u64 6408) (const u64 0)))
+    (let by (call b_set_u64 h (const u64 6416) (const u64 0)))
     (return (const unit)))
 
   (fn conn_new
@@ -2738,13 +2829,6 @@
             (return (const i64 0)))
           (do))
         (if (ne od_h (const i64 0)) (do (bytes.free od_h)) (do))
-        (let tr (bytes.truncate ltp (const u64 0)))
-        (call tp_encode_local ltp (const bool false) "" lcid "" "" (const u64 30000))
-        (if (ne (call b_get_u64 h (const u64 3824)) (const u64 0))
-          (do (call tp_put_empty ltp (call tp_disable_active_migration)))
-          (do))
-        (let tplen (bytes.len ltp))
-        (let wlp (call b_set_u64 h (const u64 144) tplen))
         (let wpend (call b_set_u64 h (const u64 1904) (const u64 1))))
       (do))
     (if (ne lcid_h (const i64 0)) (do (bytes.free lcid_h)) (do))
@@ -2784,8 +2868,10 @@
         (let rscid lcid_r)
         (if (str.eq rscid si_hdcid)
           (do (set rscid (call conn_rng_bytes (const u64 8)))) (do))
-        (let rtok (call retry_token_build rkey (const u64 1) si_hdcid rscid now))
-        (let rpkt (call retry_build rscid si_hscid rtok si_hdcid))
+        (let retv (call b_get_u64 h (const u64 2008)))
+        (let rtok (call retry_token_build rkey retv si_hdcid rscid now))
+        (let rfirst (if (eq retv (call quic_v2)) (const u8 192) (const u8 240)))
+        (let rpkt (call retry_build_ex_v rfirst retv rscid si_hscid rtok si_hdcid))
         (let oldpr (call b_get_i64 h (const u64 1808)))
         (if (ne oldpr (const i64 0)) (do (bytes.free oldpr)) (do))
         (let prh (call buf_from_string rpkt))
@@ -2799,7 +2885,8 @@
     (let rkey2 (if (and (ne rkey_h2 (const i64 0)) (gt rkey_l2 (const u64 0)))
                  (bytes.as_string rkey_h2 (const u64 0) rkey_l2) ""))
     (let tok_s (str.slice ds htok_off htok_len))
-    (let tv (call retry_token_verify rkey2 tok_s (const u64 1) now (const u64 60000000000)))
+    (let retv2 (call b_get_u64 h (const u64 2008)))
+    (let tv (call retry_token_verify rkey2 tok_s retv2 now (const u64 60000000000)))
     (let tok_ok (get tv ok))
     (if (not tok_ok)
       (do (drop tv) (return (make init_check_res (field handled (const bool true)) (field err (const u64 0)))))
@@ -2828,9 +2915,10 @@
       (do (return (const unit)))
       (do))
     (let od (call conn_load_cid h (const u64 1472) (const u64 1480)))
-    (let rok (call retry_verify ds (make pkt_hdr (field ok (const bool true)) (field err (const u64 0))
+    (let cver (call b_get_u64 h (const u64 2008)))
+    (let rok (call retry_verify_ver ds (make pkt_hdr (field ok (const bool true)) (field err (const u64 0))
       (field is_long (const bool true)) (field is_vn (const bool false))
-      (field is_retry (const bool true)) (field version (const u64 1))
+      (field is_retry (const bool true)) (field version cver)
       (field ptype (const u64 3)) (field first_byte (const u64 0))
       (field start pos) (field end_off endp) (field pkt_len (sub endp pos))
       (field dcid_off pos) (field dcid_len (const u64 0))
@@ -2839,7 +2927,7 @@
       (field length_off pos) (field pn_offset pos) (field pn_len (const u64 0))
       (field payload_off pos) (field payload_len (const u64 0))
       (field retry_tag_off (sub endp (const u64 16)))
-      (field dcid "") (field scid "") (field token "")) od))
+      (field dcid "") (field scid "") (field token "")) od cver))
     (if (not rok) (do (return (const unit))) (do))
     (let rt_htok (str.slice ds htok_off htok_len))
     (let rt_hscid (str.slice ds hscid_off hscidlen))
@@ -3165,18 +3253,24 @@
           (do))
         (return (make dp_res (field stop (const bool false)) (field next endp) (field err (const u64 0)))))
       (do))
-    (if (and islong (ne ver (call quic_v1)))
+    (if (and islong (and (ne ver (call quic_v1)) (ne ver (call quic_v2))))
       (do
         (if (and (eq role (const u64 1)) (ge len (const u64 1200)))
           (do
             (let vn_hdcid (str.slice ds hdcid_off hdcid_len))
             (let vn_hscid (str.slice ds hscid_off hscidlen))
-            (let vn (call vn_build vn_hdcid vn_hscid))
+            (let vn (call vn_build_versions vn_hdcid vn_hscid (const bool true)))
             (let vh (call buf_from_string vn))
             (let wv (call b_set_i64 h (const u64 1280) vh))
             (let wvl (call b_set_u64 h (const u64 1288) (str.len vn))))
           (do))
         (return (make dp_res (field stop (const bool true)) (field next pos) (field err (const u64 0)))))
+      (do))
+    (if (and islong (and (not isvn) (and (not isretry) (ne ver (call b_get_u64 h (const u64 2008))))))
+      (do
+        (if (and (eq role (const u64 1)) (eq (call b_get_u64 h (const u64 152)) (const u64 0)))
+          (do (let wvx (call b_set_u64 h (const u64 2008) ver)))
+          (do (return (make dp_res (field stop (const bool false)) (field next endp) (field err (const u64 0)))))))
       (do))
     (if isretry
       (do
@@ -3335,6 +3429,17 @@
     (effects io alloc)
     (if (eq h (const i64 0)) (do (return (call err_internal))) (do))
     (if (ne (call b_get_u64 h (const u64 32)) (const u64 0)) (do (return (const u64 0))) (do))
+    (if (ne (call b_get_u64 h (const u64 48)) (const u64 0)) (do (return (const u64 0))) (do))
+    (if (ne (call b_get_u64 h (const u64 40)) (const u64 0))
+      (do
+        (let ldn (str.len datagram))
+        (if (and (gt ldn (const u64 0)) (ge now (call b_get_u64 h (const u64 2032))))
+          (do
+            (let wcs (call b_set_u64 h (const u64 72) (const u64 0)))
+            (let wnr2 (call b_set_u64 h (const u64 2032) (add now (const u64 100000000)))))
+          (do))
+        (return (const u64 0)))
+      (do))
     (if (eq (call b_get_u64 h (const u64 48)) (const u64 0))
       (do
         (let etls (call conn_ensure_tls h now))
@@ -3681,25 +3786,85 @@
       (do))
     (let tblm (call b_get_i64 h (const u64 1096)))
     (let smi (const u64 1))
-    (let sentm (const bool false))
-    (while (and (not sentm) (lt smi (const u64 32)))
+    (while (lt smi (const u64 32))
       (do
         (let slotm (mul smi (const u64 256)))
         (let um (call b_get_u64 tblm (add slotm (call s_used))))
-        (if (ne um (const u64 0))
+        (if (and (ne um (const u64 0)) (lt (bytes.len bh) (const u64 900)))
           (do
+            (let sidv (call b_get_u64 tblm (add slotm (call s_id))))
+            (let rp (call b_get_u64 tblm (add slotm (call s_reset_pending))))
+            (if (ne rp (const u64 0))
+              (do
+                (let rcode (call b_get_u64 tblm (add slotm (call s_send_reset_code))))
+                (let rfs (call b_get_u64 tblm (add slotm (call s_send_len))))
+                (call frame_put_reset_stream bh sidv rcode rfs)
+                (let wrp (call b_set_u64 tblm (add slotm (call s_reset_pending)) (const u64 0)))
+                (let wrs2 (call b_set_u64 tblm (add slotm (call s_reset_sent)) (const u64 1)))
+                (set fl (bor fl (const u64 2))))
+              (do))
+            (let sp (call b_get_u64 tblm (add slotm (call s_stop_pending))))
+            (if (ne sp (const u64 0))
+              (do
+                (let scode (call b_get_u64 tblm (add slotm (call s_stop_code))))
+                (call frame_put_stop_sending bh sidv scode)
+                (let wsp (call b_set_u64 tblm (add slotm (call s_stop_pending)) (const u64 0)))
+                (let wss (call b_set_u64 tblm (add slotm (call s_stop_sent)) (const u64 1)))
+                (set fl (bor fl (const u64 2))))
+              (do))
             (let nm (call b_get_u64 tblm (add slotm (const u64 200))))
             (if (ne nm (const u64 0))
               (do
-                (let sidv (call b_get_u64 tblm (add slotm (call s_id))))
                 (let rmaxv (call b_get_u64 tblm (add slotm (call s_recv_max))))
                 (call frame_put_max_stream_data bh sidv rmaxv)
                 (let wnm (call b_set_u64 tblm (add slotm (const u64 200)) (const u64 0)))
-                (set fl (bor fl (const u64 2)))
-                (set sentm (const bool true)))
+                (set fl (bor fl (const u64 2))))
+              (do))
+            (let dbp (call b_get_u64 tblm (add slotm (call s_data_blocked))))
+            (if (ne dbp (const u64 0))
+              (do
+                (let smaxv (call b_get_u64 tblm (add slotm (call s_send_max))))
+                (call frame_put_stream_data_blocked bh sidv smaxv)
+                (let wdb (call b_set_u64 tblm (add slotm (call s_data_blocked)) (const u64 0)))
+                (set fl (bor fl (const u64 2))))
               (do)))
           (do))
         (set smi (add smi (const u64 1)))))
+    (let nmsb (call b_get_u64 h (const u64 4496)))
+    (if (ne nmsb (const u64 0))
+      (do
+        (call frame_put_max_streams bh (const bool true) (call b_get_u64 h (const u64 1064)))
+        (let wmb (call b_set_u64 h (const u64 4496) (const u64 0)))
+        (set fl (bor fl (const u64 2))))
+      (do))
+    (let nmsu (call b_get_u64 h (const u64 4504)))
+    (if (ne nmsu (const u64 0))
+      (do
+        (call frame_put_max_streams bh (const bool false) (call b_get_u64 h (const u64 1072)))
+        (let wmu (call b_set_u64 h (const u64 4504) (const u64 0)))
+        (set fl (bor fl (const u64 2))))
+      (do))
+    (let ndb (call b_get_u64 h (const u64 6400)))
+    (if (ne ndb (const u64 0))
+      (do
+        (call frame_put_data_blocked bh (call b_get_u64 h (const u64 920)))
+        (let wdb2 (call b_set_u64 h (const u64 6400) (const u64 0)))
+        (set fl (bor fl (const u64 2))))
+      (do))
+    (let nsbb (call b_get_u64 h (const u64 6408)))
+    (if (ne nsbb (const u64 0))
+      (do
+        (call frame_put_streams_blocked bh (const bool true) (call b_get_u64 h (const u64 960)))
+        (let wsbb (call b_set_u64 h (const u64 6408) (const u64 0)))
+        (set fl (bor fl (const u64 2))))
+      (do))
+    (let nsbu (call b_get_u64 h (const u64 6416)))
+    (if (ne nsbu (const u64 0))
+      (do
+        (call frame_put_streams_blocked bh (const bool false) (call b_get_u64 h (const u64 968)))
+        (let wsbu (call b_set_u64 h (const u64 6416) (const u64 0)))
+        (set fl (bor fl (const u64 2))))
+      (do))
     (return fl))
 
   (fn conn_tx_add_retrans
@@ -3809,6 +3974,19 @@
                     (let chunk2 (call min_u64 (call min_u64 sav cav) budget2))
                     (let sid2 (call b_get_u64 tbls (add slot (call s_id))))
                     (let sb2 (call b_get_i64 tbls (add slot (call s_send_h))))
+                    (if (and has_new (and (gt sav (const u64 0)) (eq chunk2 (const u64 0))))
+                      (do
+                        (let cblocked (or (ge ssent smax) (ge sdo pmax)))
+                        (if cblocked
+                          (do
+                            (if (le smax ssent)
+                              (do (let wdbl (call b_set_u64 tbls (add slot (call s_data_blocked)) (const u64 1))))
+                              (do))
+                            (if (le pmax sdo)
+                              (do (let wdb (call b_set_u64 h (const u64 6400) (const u64 1))))
+                              (do)))
+                          (do)))
+                      (do))
                     (let bifg (call b_get_u64 h (const u64 864)))
                     (let cwg (call b_get_u64 h (const u64 872)))
                     (let ccok (or (eq bifg (const u64 0)) (lt bifg cwg)))
@@ -3998,6 +4176,36 @@
     (let wn (call b_set_u64 h (const u64 4424) (const u64 0)))
     (return (const bool true)))
 
+  (fn conn_tx_add_dgram
+    (params (h i64) (bh i64))
+    (ret u64)
+    (effects io alloc)
+    (let qh (call b_get_i64 h (const u64 4528)))
+    (if (eq qh (const i64 0)) (do (return (const u64 0))) (do))
+    (let qn (bytes.len qh))
+    (if (lt qn (const u64 4)) (do (return (const u64 0))) (do))
+    (let qs (bytes.as_string qh (const u64 0) (const u64 4)))
+    (let dl (call rd_u32_be qs (const u64 0)))
+    (if (lt qn (add dl (const u64 4)))
+      (do (return (const u64 0)))
+      (do))
+    (let cur (bytes.len bh))
+    (let ovh (add (const u64 1) (call varint_len dl)))
+    (if (gt (add (add cur ovh) dl) (const u64 920))
+      (do (return (const u64 0)))
+      (do))
+    (let data (bytes.as_string qh (const u64 4) dl))
+    (call frame_put_datagram bh data)
+    (let rem (sub qn (add dl (const u64 4))))
+    (if (gt rem (const u64 0))
+      (do (let mv (bytes.copy_within qh (const u64 0) (add dl (const u64 4)) rem)))
+      (do))
+    (let tr (bytes.truncate qh rem))
+    (let wl (call b_set_u64 h (const u64 4536) rem))
+    (let sc (call b_get_u64 h (const u64 4560)))
+    (let wsc (call b_set_u64 h (const u64 4560) (add sc (const u64 1))))
+    (return (const u64 1)))
+
   (fn conn_tx_build_space
     (params (h i64) (space u64) (now u64) (out_h i64) (do_close bool))
     (ret u64)
@@ -4101,6 +4309,16 @@
                 (set got_data (const bool true)))
               (do))
             (drop r3))
+          (do))
+        (if (and (not got_data) (eq space (const u64 2)))
+          (do
+            (let r4 (call conn_tx_add_dgram h bh))
+            (if (eq r4 (const u64 1))
+              (do
+                (set fmeta (bor fmeta (const u64 16384)))
+                (set ack_el (const bool true))
+                (set got_data (const bool true)))
+              (do)))
           (do)))
       (do))
     (let pp (call conn_arr_get h (const u64 792) space))
@@ -4166,7 +4384,8 @@
               (do)))
           (do))
         (let ptype (if use_early (const u64 1) (if (eq space (const u64 0)) (const u64 0) (const u64 2))))
-        (set sealed (call seal_long out_h ptype dcid scid tk pn pnlen bh (const u64 0) payload_len cipher))))
+        (let sver (call b_get_u64 h (const u64 2008)))
+        (set sealed (call seal_long_ver out_h ptype sver dcid scid tk pn pnlen bh (const u64 0) payload_len cipher))))
     (if (eq sealed (const u64 0))
       (do (return (const u64 0)))
       (do))
@@ -4182,9 +4401,12 @@
     (if do_close
       (do
         (let wc (call b_set_u64 h (const u64 72) (const u64 1)))
-        (let dur (call conn_pto_duration h space))
-        (let hold (call max_u64 (mul dur (const u64 3)) (const u64 1000000)))
-        (let wd (call b_set_u64 h (const u64 80) (add now hold))))
+        (if (eq (call b_get_u64 h (const u64 80)) (const u64 0))
+          (do
+            (let dur (call conn_pto_duration h space))
+            (let hold (call max_u64 (mul dur (const u64 3)) (const u64 1000000)))
+            (let wd (call b_set_u64 h (const u64 80) (add now hold))))
+          (do)))
       (do))
     (if (or ack_el (ne fmeta (const u64 0)))
       (do
@@ -4390,7 +4612,13 @@
       (do
         (let seq (shr sid (const u64 2)))
         (let lim (if uni (call b_get_u64 h (const u64 968)) (call b_get_u64 h (const u64 960))))
-        (if (ge seq lim) (do (return (const bool false))) (do)))
+        (if (ge seq lim)
+          (do
+            (if uni
+              (do (let wsb (call b_set_u64 h (const u64 6416) (const u64 1))))
+              (do (let wsb2 (call b_set_u64 h (const u64 6408) (const u64 1)))))
+            (return (const bool false)))
+          (do)))
       (do
         (if (not uni)
           (do
@@ -4683,6 +4911,36 @@
     (let wc (call b_set_u64 h (const u64 200) (const u64 0)))
     (let wl (call b_set_u64 h (const u64 1272) (call b_get_u64 h (const u64 88))))
     (return (const bool true)))
+
+  (fn conn_set_version
+    (params (h i64) (ver u64))
+    (ret bool)
+    (effects io alloc)
+    (if (eq h (const i64 0)) (do (return (const bool false))) (do))
+    (if (and (ne ver (call quic_v1)) (ne ver (call quic_v2)))
+      (do (return (const bool false)))
+      (do))
+    (if (eq (call conn_role h) (const u64 0))
+      (do
+        (if (eq (call b_get_u64 h (const u64 1904)) (const u64 0))
+          (do (return (const bool false)))
+          (do))
+        (let wv (call b_set_u64 h (const u64 2008) ver))
+        (let od (call conn_load_cid h (const u64 1472) (const u64 1480)))
+        (return (call conn_init_initial_ciphers h od)))
+      (do
+        (if (ne (call b_get_u64 h (const u64 152)) (const u64 0))
+          (do (return (const bool false)))
+          (do))
+        (let wv2 (call b_set_u64 h (const u64 2008) ver))
+        (return (const bool true)))))
+
+  (fn conn_version
+    (params (h i64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq h (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call b_get_u64 h (const u64 2008))))
 
   (fn conn_set_cc
     (params (h i64) (alg u64))
@@ -4979,6 +5237,113 @@
     (effects io alloc)
     (if (eq h (const i64 0)) (do (return "")) (do))
     (return (call b_slice_to_string h (const u64 1544) (const u64 16))))
+
+  ;; ---- ANQ-4: local transport parameter configuration ----
+
+  (fn conn_can_config
+    (params (h i64))
+    (ret bool)
+    (effects io alloc)
+    (if (eq h (const i64 0)) (do (return (const bool false))) (do))
+    (if (eq (call conn_role h) (const u64 0))
+      (do (return (ne (call b_get_u64 h (const u64 1904)) (const u64 0))))
+      (do))
+    (return (eq (call b_get_u64 h (const u64 152)) (const u64 0))))
+
+  (fn conn_set_max_idle_ms
+    (params (h i64) (ms u64))
+    (ret bool)
+    (effects io alloc)
+    (if (not (call conn_can_config h)) (do (return (const bool false))) (do))
+    (let w (call b_set_u64 h (const u64 96) ms))
+    (return (const bool true)))
+
+  (fn conn_set_max_udp_payload_size
+    (params (h i64) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (not (call conn_can_config h))
+            (or (lt val (const u64 1200)) (gt val (const u64 65527))))
+      (do (return (const bool false)))
+      (do))
+    (let w (call b_set_u64 h (const u64 3800) val))
+    (return (const bool true)))
+
+  (fn conn_set_initial_max_data
+    (params (h i64) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (not (call conn_can_config h)) (do (return (const bool false))) (do))
+    (let w (call b_set_u64 h (const u64 1024) val))
+    (let wcc (call b_set_u64 h (const u64 1040) (const u64 0)))
+    (let wcm (call b_set_u64 h (const u64 1032) (const u64 0)))
+    (return (const bool true)))
+
+  (fn conn_set_initial_max_stream_data
+    (params (h i64) (bidi bool) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (not (call conn_can_config h)) (do (return (const bool false))) (do))
+    (if bidi
+      (do (let wb (call b_set_u64 h (const u64 1048) val)))
+      (do (let wu (call b_set_u64 h (const u64 1056) val))))
+    (return (const bool true)))
+
+  (fn conn_set_initial_max_streams
+    (params (h i64) (bidi bool) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (not (call conn_can_config h)) (gt val (const u64 32)))
+      (do (return (const bool false)))
+      (do))
+    (if bidi
+      (do
+        (let wb (call b_set_u64 h (const u64 1064) val))
+        (let wba (call b_set_u64 h (const u64 4512) val)))
+      (do
+        (let wu (call b_set_u64 h (const u64 1072) val))
+        (let wua (call b_set_u64 h (const u64 4520) val))))
+    (return (const bool true)))
+
+  (fn conn_set_ack_delay_exponent
+    (params (h i64) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (not (call conn_can_config h)) (gt val (const u64 20)))
+      (do (return (const bool false)))
+      (do))
+    (let w (call b_set_u64 h (const u64 3808) val))
+    (return (const bool true)))
+
+  (fn conn_set_max_ack_delay
+    (params (h i64) (ms u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (not (call conn_can_config h)) (ge ms (const u64 16384)))
+      (do (return (const bool false)))
+      (do))
+    (let w (call b_set_u64 h (const u64 3816) ms))
+    (return (const bool true)))
+
+  (fn conn_set_active_connection_id_limit
+    (params (h i64) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (not (call conn_can_config h)) (or (lt val (const u64 2)) (gt val (const u64 8))))
+      (do (return (const bool false)))
+      (do))
+    (let w (call b_set_u64 h (const u64 3832) val))
+    (return (const bool true)))
+
+  (fn conn_set_max_datagram_frame_size
+    (params (h i64) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (not (call conn_can_config h)) (gt val (const u64 65535)))
+      (do (return (const bool false)))
+      (do))
+    (let w (call b_set_u64 h (const u64 3840) val))
+    (return (const bool true)))
 
   ;; ---- ANQ-2: Preferred Address, CID rotation, migration and path validation ----
 
@@ -5328,6 +5693,141 @@
     (if (eq h (const i64 0)) (do (return (const u64 0))) (do))
     (return (call b_get_u64 h (const u64 4408))))
 
+  (fn conn_reset_stream
+    (params (h i64) (sid u64) (code u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (eq h (const i64 0))
+            (or (ne (call b_get_u64 h (const u64 32)) (const u64 0))
+                (ne (call b_get_u64 h (const u64 48)) (const u64 0))))
+      (do (return (const bool false)))
+      (do))
+    (let role (call conn_role h))
+    (let uni (ne (band sid (const u64 2)) (const u64 0)))
+    (let local_init (eq (band sid (const u64 1)) role))
+    (if (and uni (not local_init)) (do (return (const bool false))) (do))
+    (if local_init
+      (do
+        (let seq (shr sid (const u64 2)))
+        (let lim (if uni (call b_get_u64 h (const u64 968)) (call b_get_u64 h (const u64 960))))
+        (if (ge seq lim) (do (return (const bool false))) (do)))
+      (do
+        (if (not uni)
+          (do
+            (let seq2 (shr sid (const u64 2)))
+            (let lim2 (call b_get_u64 h (const u64 1064)))
+            (if (ge seq2 lim2) (do (return (const bool false))) (do)))
+          (do))))
+    (let slot (call conn_stream_new h sid))
+    (if (eq slot (const u64 0)) (do (return (const bool false))) (do))
+    (let tbl (call b_get_i64 h (const u64 1096)))
+    (let w0 (call b_set_u64 tbl (add slot (call s_send_reset)) (const u64 1)))
+    (let w1 (call b_set_u64 tbl (add slot (call s_send_reset_code)) code))
+    (let w2 (call b_set_u64 tbl (add slot (call s_reset_pending)) (const u64 1)))
+    (return (const bool true)))
+
+  (fn conn_stop_sending
+    (params (h i64) (sid u64) (code u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (eq h (const i64 0))
+            (or (ne (call b_get_u64 h (const u64 32)) (const u64 0))
+                (ne (call b_get_u64 h (const u64 48)) (const u64 0))))
+      (do (return (const bool false)))
+      (do))
+    (let role (call conn_role h))
+    (let uni (ne (band sid (const u64 2)) (const u64 0)))
+    (let local_init (eq (band sid (const u64 1)) role))
+    (if (and uni local_init) (do (return (const bool false))) (do))
+    (if (not local_init)
+      (do
+        (let seq (shr sid (const u64 2)))
+        (let lim (if uni (call b_get_u64 h (const u64 1072)) (call b_get_u64 h (const u64 1064))))
+        (if (ge seq lim) (do (return (const bool false))) (do)))
+      (do))
+    (let slot (call conn_stream_new h sid))
+    (if (eq slot (const u64 0)) (do (return (const bool false))) (do))
+    (let tbl (call b_get_i64 h (const u64 1096)))
+    (let w0 (call b_set_u64 tbl (add slot (call s_stop_pending)) (const u64 1)))
+    (let w1 (call b_set_u64 tbl (add slot (call s_stop_code)) code))
+    (return (const bool true)))
+
+  (fn conn_set_max_streams
+    (params (h i64) (bidi bool) (val u64))
+    (ret bool)
+    (effects io alloc)
+    (if (or (eq h (const i64 0)) (gt val (const u64 31)))
+      (do (return (const bool false)))
+      (do))
+    (if bidi
+      (do
+        (let cur (call b_get_u64 h (const u64 1064)))
+        (if (le val cur) (do (return (const bool false))) (do))
+        (let w0 (call b_set_u64 h (const u64 1064) val))
+        (let w1 (call b_set_u64 h (const u64 4512) val))
+        (let w2 (call b_set_u64 h (const u64 4496) (const u64 1))))
+      (do
+        (let cur2 (call b_get_u64 h (const u64 1072)))
+        (if (le val cur2) (do (return (const bool false))) (do))
+        (let w3 (call b_set_u64 h (const u64 1072) val))
+        (let w4 (call b_set_u64 h (const u64 4520) val))
+        (let w5 (call b_set_u64 h (const u64 4504) (const u64 1)))))
+    (return (const bool true)))
+
+  (fn conn_dgram_send
+    (params (h i64) (data string))
+    (ret bool)
+    (effects io alloc)
+    (if (or (eq h (const i64 0))
+            (or (ne (call b_get_u64 h (const u64 32)) (const u64 0))
+                (ne (call b_get_u64 h (const u64 48)) (const u64 0))))
+      (do (return (const bool false)))
+      (do))
+    (let pmax (call b_get_u64 h (const u64 2048)))
+    (if (eq pmax (const u64 0)) (do (return (const bool false))) (do))
+    (let n (str.len data))
+    (let tot (add (const u64 1) (add (call varint_len n) n)))
+    (if (gt tot pmax) (do (return (const bool false))) (do))
+    (let qh (call b_get_i64 h (const u64 4528)))
+    (if (eq qh (const i64 0))
+      (do
+        (set qh (call buf_out (const u64 128)))
+        (let w0 (call b_set_i64 h (const u64 4528) qh)))
+      (do))
+    (if (gt (add (bytes.len qh) (add n (const u64 4))) (const u64 1048576))
+      (do (return (const bool false)))
+      (do))
+    (let hi (call b_append_u8 qh (cast wrap u8 (band (shr n (const u64 24)) (const u64 255)))))
+    (let h2 (call b_append_u8 qh (cast wrap u8 (band (shr n (const u64 16)) (const u64 255)))))
+    (let h3 (call b_append_u8 qh (cast wrap u8 (band (shr n (const u64 8)) (const u64 255)))))
+    (let h4 (call b_append_u8 qh (cast wrap u8 (band n (const u64 255)))))
+    (let ap (call b_append_str qh data))
+    (let wl (call b_set_u64 h (const u64 4536) (bytes.len qh)))
+    (return (const bool true)))
+
+  (fn conn_dgram_pending
+    (params (h i64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq h (const i64 0)) (do (return (const u64 0))) (do))
+    (let qh (call b_get_i64 h (const u64 4528)))
+    (if (eq qh (const i64 0)) (do (return (const u64 0))) (do))
+    (return (bytes.len qh)))
+
+  (fn conn_dgram_recv_count
+    (params (h i64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq h (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call b_get_u64 h (const u64 4552))))
+
+  (fn conn_dgram_send_count
+    (params (h i64))
+    (ret u64)
+    (effects io alloc)
+    (if (eq h (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call b_get_u64 h (const u64 4560))))
+
   (fn conn_free_buf
     (params (v i64))
     (ret unit)
@@ -5385,6 +5885,7 @@
     (call conn_free_buf (call b_get_i64 h (const u64 3624)))
     (call conn_free_buf (call b_get_i64 h (const u64 3640)))
     (call conn_free_buf (call b_get_i64 h (const u64 3688)))
+    (call conn_free_buf (call b_get_i64 h (const u64 4528)))
     (call conn_free_buf (call b_get_i64 h (const u64 1760)))
     (call conn_free_buf (call b_get_i64 h (const u64 1808)))
     (call conn_free_buf (call b_get_i64 h (const u64 1792)))

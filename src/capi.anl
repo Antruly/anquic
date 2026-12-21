@@ -2,7 +2,7 @@
   (module anquic.capi)
 
   (import "const.anl"
-    (only quic_v1 max_varint))
+    (only quic_v1 quic_v2 max_varint))
   (import "util.anl"
     (only buf_out buf_new b_len b_set_len b_read_ptr b_write_ptr b_append_ptr
           b_append_u8 b_slice_to_string b_take_string b_append_zeros
@@ -13,11 +13,11 @@
   (import "wire.anl"
     (only pkt_parse pkt_parse_meta pkt_hdr pkt_parse_long pkt_parse_short
           decode_pn pn_encode_len put_pn_buf vn_build
-          retry_build_ex retry_verify seal_long seal_short
+          retry_build_ex retry_verify seal_long seal_long_ver seal_short
           pkt_open_buf pkt_open_res unprotect_basic hp_res))
   (import "aead.anl"
     (only retry_tag retry_tag_into cipher_new cipher_free cipher_is_ready cipher_kind
-          cipher_initial cipher_init_from_secret cipher_init_raw_handles
+          cipher_initial cipher_initial_ver cipher_init_from_secret cipher_init_from_secret_ver cipher_init_raw_handles
           cipher_update_inplace cipher_hp_mask cipher_hp_protect cipher_hp_unprotect
           hkdf_extract hkdf_expand_label))
   (import "conn.anl"
@@ -45,7 +45,13 @@
           conn_persistent_events conn_pto_count conn_set_ecn conn_set_send_ecn conn_get_send_ecn
           conn_recv_ecn conn_rx_ecn conn_tx_ecn conn_ecn_events conn_set_pmtu conn_pmtu
           conn_pmtu_max conn_pmtu_probe_count conn_pmtu_loss_count conn_set_pacing
-          conn_pacing_tokens))
+          conn_pacing_tokens conn_set_version conn_version conn_set_max_idle_ms
+          conn_set_max_udp_payload_size conn_set_initial_max_data
+          conn_set_initial_max_stream_data conn_set_initial_max_streams
+          conn_set_ack_delay_exponent conn_set_max_ack_delay
+          conn_set_active_connection_id_limit conn_set_max_datagram_frame_size
+          conn_reset_stream conn_stop_sending conn_set_max_streams conn_dgram_send
+          conn_dgram_pending conn_dgram_recv_count conn_dgram_send_count))
   (import "frame.anl"
     (only frame_parse frame_ack_eliciting frame_allowed
           frame_put_padding frame_put_ping frame_put_ack_header frame_put_ack_range
@@ -55,7 +61,7 @@
           frame_put_data_blocked frame_put_stream_data_blocked frame_put_streams_blocked
           frame_put_new_connection_id frame_put_retire_connection_id
           frame_put_path_challenge frame_put_path_response
-          frame_put_connection_close frame_put_handshake_done))
+          frame_put_connection_close frame_put_handshake_done frame_put_datagram))
 
   ;; ---- C pointer / buffer helpers ----
 
@@ -2888,5 +2894,327 @@
       (do (return (const i64 -7)))
       (do))
     (return (cast wrap i64 (call conn_pacing_tokens (call capi_conn_inner c)))))
+
+
+  ;; ---- ANQ-4: QUIC v2, DATAGRAM, transport parameters and stream control ----
+
+  (fn capi_optional_str
+    (params (addr u64) (len u64))
+    (ret string)
+    (effects io alloc)
+    (if (or (eq len (const u64 0)) (eq addr (const u64 0)))
+      (do (return ""))
+      (do))
+    (let h (call capi_in_bytes addr len))
+    (let v (call capi_view h len))
+    (bytes.free h)
+    (return v))
+
+  (fn capi_with_bytes_str
+    (params (addr u64) (len u64) (sv string))
+    (ret string)
+    (effects io alloc)
+    (if (or (eq len (const u64 0)) (eq addr (const u64 0)))
+      (do (return ""))
+      (do))
+    (return sv))
+
+  (fn capi_str_call
+    (params (h i64) (addr u64) (len u64))
+    (ret i64)
+    (effects io alloc)
+    (if (or (eq len (const u64 0)) (eq addr (const u64 0)))
+      (do (return (const i64 0)))
+      (do))
+    (let bh (call capi_in_bytes addr len))
+    (return bh))
+
+  (fn anq_conn_set_version
+    (params (c i64) (ver u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_version (call capi_conn_inner c) ver)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_version
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_version (call capi_conn_inner c)))))
+
+  (fn anq_cipher_new_initial_ver
+    (params (dcid u64) (dcid_len u64) (is_server i32) (is_tx i32) (version u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (or (gt dcid_len (const u64 20))
+            (and (gt dcid_len (const u64 0)) (eq dcid (const u64 0))))
+      (do (return (const i64 0)))
+      (do))
+    (let dh (call capi_in_bytes dcid dcid_len))
+    (let ds (call capi_view dh dcid_len))
+    (let h (call cipher_initial_ver ds (ne is_server (const i32 0)) (ne is_tx (const i32 0)) version))
+    (bytes.free dh)
+    (return h))
+
+  (fn anq_cipher_new_from_secret_ver
+    (params (kind u64) (is_tx i32) (secret u64) (secret_len u64) (version u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (or (gt kind (const u64 2))
+            (or (eq secret (const u64 0)) (eq secret_len (const u64 0))))
+      (do (return (const i64 0)))
+      (do))
+    (if (gt secret_len (const u64 64))
+      (do (return (const i64 0)))
+      (do))
+    (let sh (call capi_in_bytes secret secret_len))
+    (let h (call cipher_new))
+    (let ok (call cipher_init_from_secret_ver h kind (ne is_tx (const i32 0)) sh (const u64 0) secret_len version))
+    (bytes.free sh)
+    (if ok (do (return h)) (do))
+    (call cipher_free h)
+    (return (const i64 0)))
+
+  (fn anq_packet_seal_long_ver
+    (params (c i64) (ptype u64) (version u64)
+            (dcid u64) (dcid_len u64) (scid u64) (scid_len u64)
+            (token u64) (token_len u64)
+            (pn u64) (pn_len u64)
+            (payload u64) (payload_len u64)
+            (out u64) (cap u64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (or (le c (const i64 0))
+            (or (gt ptype (const u64 2))
+                (or (gt dcid_len (const u64 20))
+                    (or (gt scid_len (const u64 20))
+                        (or (gt token_len (const u64 20))
+                            (or (lt pn_len (const u64 1)) (gt pn_len (const u64 4))))))))
+      (do (return (const i64 -1)))
+      (do))
+    (if (or (and (gt dcid_len (const u64 0)) (eq dcid (const u64 0)))
+            (or (and (gt scid_len (const u64 0)) (eq scid (const u64 0)))
+                (or (and (gt token_len (const u64 0)) (eq token (const u64 0)))
+                    (and (gt payload_len (const u64 0)) (eq payload (const u64 0))))))
+      (do (return (const i64 -1)))
+      (do))
+    (let dch (call capi_in_bytes dcid dcid_len))
+    (let sch (call capi_in_bytes scid scid_len))
+    (let tkh (call capi_in_bytes token token_len))
+    (let ph (call capi_in_bytes payload payload_len))
+    (let ds (call capi_view dch dcid_len))
+    (let ss (call capi_view sch scid_len))
+    (let ts (call capi_view tkh token_len))
+    (let outh (call buf_out (add payload_len (add token_len (const u64 160)))))
+    (let n (call seal_long_ver outh ptype version ds ss ts pn pn_len ph (const u64 0) payload_len c))
+    (bytes.free ph)
+    (bytes.free dch)
+    (bytes.free sch)
+    (bytes.free tkh)
+    (if (eq n (const u64 0))
+      (do (bytes.free outh) (return (const i64 -4)))
+      (do))
+    (let res (call capi_emit outh (const u64 0) n out cap))
+    (bytes.free outh)
+    (return res))
+
+  (fn anq_fb_datagram
+    (params (b i64) (data u64) (len u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (or (le b (const i64 0)) (and (gt len (const u64 0)) (eq data (const u64 0))))
+      (do (return (const i32 -1)))
+      (do))
+    (let bh (call capi_in_bytes data len))
+    (let ds (call capi_view bh len))
+    (call frame_put_datagram b ds)
+    (bytes.free bh)
+    (return (const i32 0)))
+
+  (fn anq_conn_dgram_send
+    (params (c i64) (data u64) (len u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (and (gt len (const u64 0)) (eq data (const u64 0)))
+      (do (return (const i32 -1)))
+      (do))
+    (let bh (call capi_in_bytes data len))
+    (let ds (call capi_view bh len))
+    (let ok (call conn_dgram_send (call capi_conn_inner c) ds))
+    (bytes.free bh)
+    (if ok (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_dgram_pending
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_dgram_pending (call capi_conn_inner c)))))
+
+  (fn anq_conn_dgram_recv_count
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_dgram_recv_count (call capi_conn_inner c)))))
+
+  (fn anq_conn_dgram_send_count
+    (params (c i64))
+    (ret i64)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i64 -7)))
+      (do))
+    (return (cast wrap i64 (call conn_dgram_send_count (call capi_conn_inner c)))))
+
+  (fn anq_conn_reset_stream
+    (params (c i64) (sid u64) (code u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_reset_stream (call capi_conn_inner c) sid code)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_stop_sending
+    (params (c i64) (sid u64) (code u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_stop_sending (call capi_conn_inner c) sid code)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_max_streams
+    (params (c i64) (bidi i32) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c))
+      (do (return (const i32 -7)))
+      (do))
+    (if (call conn_set_max_streams (call capi_conn_inner c) (ne bidi (const i32 0)) val)
+      (do (return (const i32 0)))
+      (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_max_idle_ms
+    (params (c i64) (ms u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_max_idle_ms (call capi_conn_inner c) ms) (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_max_udp_payload_size
+    (params (c i64) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_max_udp_payload_size (call capi_conn_inner c) val) (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_initial_max_data
+    (params (c i64) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_initial_max_data (call capi_conn_inner c) val) (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_initial_max_stream_data
+    (params (c i64) (bidi i32) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_initial_max_stream_data (call capi_conn_inner c) (ne bidi (const i32 0)) val)
+      (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_initial_max_streams
+    (params (c i64) (bidi i32) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_initial_max_streams (call capi_conn_inner c) (ne bidi (const i32 0)) val)
+      (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_ack_delay_exponent
+    (params (c i64) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_ack_delay_exponent (call capi_conn_inner c) val) (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_max_ack_delay
+    (params (c i64) (ms u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_max_ack_delay (call capi_conn_inner c) ms) (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_active_connection_id_limit
+    (params (c i64) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_active_connection_id_limit (call capi_conn_inner c) val)
+      (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
+
+  (fn anq_conn_set_max_datagram_frame_size
+    (params (c i64) (val u64))
+    (ret i32)
+    (effects io alloc)
+    (export c)
+    (if (not (call capi_conn_valid c)) (do (return (const i32 -7))) (do))
+    (if (call conn_set_max_datagram_frame_size (call capi_conn_inner c) val)
+      (do (return (const i32 0))) (do))
+    (return (const i32 -1)))
 
 )
