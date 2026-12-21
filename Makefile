@@ -15,6 +15,9 @@ BRIDGE := ffi/anquic_bridge.c
 SHIM := ffi/anquic_shim.c
 SRCS := $(wildcard src/*.anl)
 FFI_DEPS := $(BRIDGE) $(SHIM) $(BINDING) $(ABI)
+CAPI_SRC := src/capi.anl
+CAPI_MAP := ffi/anquic_capi.map
+CAPI_LIB := $(BUILD)/libanquic.so
 
 NATIVE_FLAGS := -O3 -march=native
 BASELINE_FLAGS := -O3
@@ -28,7 +31,7 @@ ANL_OSSL_LIBS := $(OSSL_STATIC_LIBDIR)/libssl.a $(OSSL_STATIC_LIBDIR)/libcrypto.
 NGTCP2_INC := -I$(NGTCP2_DIR)/lib -I$(NGTCP2_DIR)/lib/includes -I$(NGTCP2_DIR)/crypto -I$(NGTCP2_DIR)/crypto/includes -I$(NGTCP2_BUILD) -I$(NGTCP2_BUILD)/lib/includes
 NGTCP2_LIBS := $(NGTCP2_BUILD)/lib/libngtcp2.a $(NGTCP2_BUILD)/crypto/ossl/libngtcp2_crypto_ossl.a
 
-.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench clean
+.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench lib clean
 
 all: build
 
@@ -123,6 +126,14 @@ $(BUILD)/bench_ngtcp2_native: tests/bench/bench_ngtcp2.c | prepare
 
 bench: $(BUILD)/bench_anquic $(BUILD)/bench_anquic_baseline $(BUILD)/bench_ngtcp2 $(BUILD)/bench_ngtcp2_native
 	./tests/bench/run_bench.sh
+
+lib: $(CAPI_LIB)
+
+$(BUILD)/anquic_capi.ll: $(CAPI_SRC) $(SRCS) $(FFI_DEPS) | prepare
+	$(ANLANGC) ffi-emit-llvm $(ABI) $(BINDING) $(CAPI_SRC) $@
+
+$(CAPI_LIB): $(BUILD)/anquic_capi.ll $(BRIDGE) $(SHIM) $(FFI_DEPS) $(CAPI_MAP) | prepare
+	$(CLANG) $(NATIVE_FLAGS) -fPIC -shared $< $(BRIDGE) $(SHIM) $(OSSL_INC) $(ANL_OSSL_LIBS) -Wl,--version-script=$(CAPI_MAP) -o $@
 
 clean:
 	rm -rf $(BUILD)

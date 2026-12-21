@@ -715,9 +715,10 @@
 
   ;; ---- Retry integrity tag (RFC 9001 5.8) ----
 
-  (fn retry_tag
-    (params (odcid string) (retry_no_tag string))
-    (ret string)
+  ;; Computes the 16-byte Retry integrity tag into tag_h (capacity >= 16).
+  (fn retry_tag_into
+    (params (odcid string) (retry_no_tag string) (tag_h i64))
+    (ret bool)
     (effects io alloc)
     (let keyh (call buf_from_hex "be0c690b9f66575a1d766b54e368c84e"))
     (let nonceh (call buf_from_hex "461599d35d632bf2239825bb"))
@@ -741,8 +742,7 @@
     (let outl (unsafe (call b_ptr_at scratch (const u64 0))))
     (let aadp (unsafe (call b_ptr_at aad (const u64 0))))
     (let r4 (unsafe (call.extern anquicossl evp_encrypt_update ctx nullp outl aadp (cast wrap i32 alen))))
-    (let tagh (call buf_new (const u64 16)))
-    (let tagp (unsafe (call b_ptr_at tagh (const u64 0))))
+    (let tagp (unsafe (call b_ptr_at tag_h (const u64 0))))
     (let r5 (unsafe (call.extern anquicossl evp_encrypt_final_ex ctx tagp outl)))
     (let r6 (unsafe (call.extern anquicossl evp_cipher_ctx_ctrl ctx (call evp_ctrl_aead_get_tag) (const i32 16) tagp)))
     (let ok (and (gt r0 (const i32 0)) (and (gt r1 (const i32 0)) (and (gt r2 (const i32 0)) (and (gt r3 (const i32 0)) (and (gt r4 (const i32 0)) (and (gt r5 (const i32 0)) (gt r6 (const i32 0)))))))))
@@ -751,6 +751,14 @@
     (bytes.free nonceh)
     (bytes.free aad)
     (bytes.free scratch)
+    (return ok))
+
+  (fn retry_tag
+    (params (odcid string) (retry_no_tag string))
+    (ret string)
+    (effects io alloc)
+    (let tagh (call buf_new (const u64 16)))
+    (let ok (call retry_tag_into odcid retry_no_tag tagh))
     (if ok
       (do (return (call b_take_string tagh)))
       (do))

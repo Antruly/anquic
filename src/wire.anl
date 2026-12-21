@@ -124,8 +124,8 @@
       (field retry_tag_off off)
       (field dcid "") (field scid "") (field token ""))))
 
-  (fn parse_long_full
-    (params (s string) (off u64) (end u64))
+  (fn parse_long_full_m
+    (params (s string) (off u64) (end u64) (keep bool))
     (ret pkt_hdr)
     (effects alloc)
     (let sn (str.len s))
@@ -162,8 +162,8 @@
       (do))
     (let soff p3)
     (let p4 (add p3 slen))
-    (let dstr (str.slice s doff dlen))
-    (let sstr (str.slice s soff slen))
+    (let dstr (if keep (str.slice s doff dlen) ""))
+    (let sstr (if keep (str.slice s soff slen) ""))
     ;; Version Negotiation (version 0)
     (if (eq ver (const u64 0))
       (do
@@ -214,7 +214,7 @@
         (let toff p4)
         (let tlen (sub tagoff toff))
         (let tend end)
-        (let tstr (str.slice s toff tlen))
+        (let tstr (if keep (str.slice s toff tlen) ""))
         (return (make pkt_hdr
           (field ok (const bool true)) (field err (const u64 0))
           (field is_long (const bool true)) (field is_vn (const bool false))
@@ -254,7 +254,7 @@
         (if (gt t_len (sub end t_off))
           (do (return (call hdr_err off end (const u64 1))))
           (do))
-        (set t_str (str.slice s t_off t_len))
+        (if keep (do (set t_str (str.slice s t_off t_len))) (do))
         (set tp4 (add t_off t_len)))
       (do))
     (let len_off tp4)
@@ -317,19 +317,24 @@
       (field retry_tag_off pn_off)
       (field dcid dstr) (field scid sstr) (field token t_str))))
 
+  (fn parse_long_full
+    (params (s string) (off u64) (end u64))
+    (ret pkt_hdr)
+    (effects alloc)
+    (return (call parse_long_full_m s off end (const bool true))))
+
   ;; Fast path for a well-formed QUIC v1 Initial long header with an
   ;; 8-byte DCID, empty SCID and token, and a 2-byte Length varint (the
   ;; common client Initial shape). Any other header falls back to the full
   ;; parser unchanged.
-  (fn parse_long
-    (inline)
-    (params (s string) (off u64) (end u64))
+  (fn parse_long_m
+    (params (s string) (off u64) (end u64) (keep bool))
     (ret pkt_hdr)
     (effects alloc)
     (let sn (str.len s))
     (if (gt end sn) (do (set end sn)) (do))
     (if (lt (sub end off) (const u64 22))
-      (do (return (call parse_long_full s off end)))
+      (do (return (call parse_long_full_m s off end keep)))
       (do))
     ;; Bytes off..off+7: first byte (long, fixed, ptype 0), version 1 and
     ;; DCID length 8. Bytes off+14..off+17: SCID length 0, token length 0,
@@ -337,24 +342,24 @@
     (let w0 (str.load_u64_le_unchecked s off))
     (if (ne (band w0 (const u64 281474976710640))
             (const u64 8800387989696))
-      (do (return (call parse_long_full s off end)))
+      (do (return (call parse_long_full_m s off end keep)))
       (do))
     (let w1 (str.load_u64_le_unchecked s (add off (const u64 14))))
     (if (ne (band w1 (const u64 12648447)) (const u64 4194304))
-      (do (return (call parse_long_full s off end)))
+      (do (return (call parse_long_full_m s off end keep)))
       (do))
     (let paylen (bor (band (shr w1 (const u64 8)) (const u64 16128))
                      (band (shr w1 (const u64 24)) (const u64 255))))
     (let pn_off (add off (const u64 18)))
     (if (or (lt paylen (const u64 17)) (gt paylen (sub end pn_off)))
-      (do (return (call parse_long_full s off end)))
+      (do (return (call parse_long_full_m s off end keep)))
       (do))
     (let pend (add pn_off paylen))
     (let first (band w0 (const u64 255)))
     (let doff (add off (const u64 6)))
     (let soff (add off (const u64 15)))
     (let toff (add off (const u64 16)))
-    (let dstr (str.slice s doff (const u64 8)))
+    (let dstr (if keep (str.slice s doff (const u64 8)) ""))
     (return (make pkt_hdr
       (field ok (const bool true)) (field err (const u64 0))
       (field is_long (const bool true)) (field is_vn (const bool false))
@@ -369,9 +374,15 @@
       (field retry_tag_off pn_off)
       (field dcid dstr) (field scid "") (field token ""))))
 
-  (fn parse_short
+  (fn parse_long
     (inline)
-    (params (s string) (off u64) (end u64) (dcid_len u64))
+    (params (s string) (off u64) (end u64))
+    (ret pkt_hdr)
+    (effects alloc)
+    (return (call parse_long_m s off end (const bool true))))
+
+  (fn parse_short_m
+    (params (s string) (off u64) (end u64) (dcid_len u64) (keep bool))
     (ret pkt_hdr)
     (effects alloc)
     (if (gt dcid_len (const u64 20))
@@ -392,7 +403,7 @@
     (if (ge pn_off end)
       (do (return (call hdr_err off end (const u64 1))))
       (do))
-    (let dstr (str.slice s pnon dcid_len))
+    (let dstr (if keep (str.slice s pnon dcid_len) ""))
     (return (make pkt_hdr
       (field ok (const bool true)) (field err (const u64 0))
       (field is_long (const bool false)) (field is_vn (const bool false))
@@ -406,6 +417,13 @@
       (field payload_off pn_off) (field payload_len (sub end pn_off))
       (field retry_tag_off end)
       (field dcid dstr) (field scid "") (field token ""))))
+
+  (fn parse_short
+    (inline)
+    (params (s string) (off u64) (end u64) (dcid_len u64))
+    (ret pkt_hdr)
+    (effects alloc)
+    (return (call parse_short_m s off end dcid_len (const bool true))))
 
   (fn pkt_parse_long
     (inline)
@@ -421,8 +439,8 @@
     (effects alloc)
     (return (call parse_short s off end dcid_len)))
 
-  (fn pkt_parse
-    (params (s string) (off u64) (end u64) (dcid_len u64))
+  (fn pkt_parse_m
+    (params (s string) (off u64) (end u64) (dcid_len u64) (keep bool))
     (ret pkt_hdr)
     (effects alloc)
     (let n (str.len s))
@@ -432,9 +450,24 @@
       (do))
     (let fb (cast wrap u64 (call rd_u8 s off)))
     (if (ne (band fb (const u64 128)) (const u64 0))
-      (do (return (call parse_long s off end)))
+      (do (return (call parse_long_m s off end keep)))
       (do))
-    (return (call parse_short s off end dcid_len)))
+    (return (call parse_short_m s off end dcid_len keep)))
+
+
+  (fn pkt_parse
+    (params (s string) (off u64) (end u64) (dcid_len u64))
+    (ret pkt_hdr)
+    (effects alloc)
+    (return (call pkt_parse_m s off end dcid_len (const bool true))))
+
+  ;; Header parse without materializing the DCID/SCID/Token strings; offsets
+  ;; and lengths in the returned header are identical to pkt_parse.
+  (fn pkt_parse_meta
+    (params (s string) (off u64) (end u64) (dcid_len u64))
+    (ret pkt_hdr)
+    (effects alloc)
+    (return (call pkt_parse_m s off end dcid_len (const bool false))))
 
   ;; ---- packet number coding (RFC 9000 17.1 / Appendix A.2/A.3) ----
 

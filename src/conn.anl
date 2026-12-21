@@ -25,7 +25,7 @@
           cipher_seal_payload cipher_open_payload cipher_update_inplace cipher_is_ready
           cipher_set_hp_owns cipher_kind cipher_hp_mask o_secret o_sec_len))
   (import "wire.anl"
-    (only pkt_parse pkt_open_buf pkt_open_basic seal_long seal_short unprotect_header decode_pn
+    (only pkt_parse pkt_parse_meta pkt_open_buf pkt_open_basic seal_long seal_short unprotect_header decode_pn
           put_pn_buf pn_encode_len vn_build vn_contains_version
           retry_build retry_verify reset_build reset_token_eq
           tp_decode tp_encode_local tp_default tp_put_int tp_put_bytes
@@ -110,9 +110,9 @@
     (effects io alloc)
     (return (call b_get_u64 h (const u64 0))))
 
-  (fn conn_rng_bytes
+  (fn conn_rng_buf
     (params (n u64))
-    (ret string)
+    (ret i64)
     (effects io alloc)
     (let h (call buf_new n))
     (let p (unsafe (call b_ptr_at h (const u64 0))))
@@ -120,6 +120,13 @@
     (if (le r (const i32 0))
       (do (let z (call b_zero h (const u64 0) n)))
       (do))
+    (return h))
+
+  (fn conn_rng_bytes
+    (params (n u64))
+    (ret string)
+    (effects io alloc)
+    (let h (call conn_rng_buf n))
     (let s (call b_take_string h))
     (bytes.free h)
     (return s))
@@ -1687,14 +1694,23 @@
       (do))
     (let tp (call b_get_i64 h (const u64 136)))
     (let tr (bytes.truncate tp (const u64 0)))
-    (let lcid (call conn_load_cid h (const u64 1408) (const u64 1416)))
-    (let rtok (call b_slice_to_string h (const u64 1544) (const u64 16)))
+    (let lcidn (call b_get_u64 h (const u64 1408)))
+    (let lcid (if (gt lcidn (const u64 0))
+      (call b_as_string h (const u64 1416) lcidn)
+      ""))
+    (let rtok (call b_as_string h (const u64 1544) (const u64 16)))
     (let mid (call b_get_u64 h (const u64 96)))
     (call tp_encode_local tp (const bool true) odcid lcid "" rtok mid)
     (let tplen (bytes.len tp))
     (let wl (call b_set_u64 h (const u64 144) tplen))
-    (let certf (call conn_load_cfg h (const u64 1720)))
-    (let keyf (call conn_load_cfg h (const u64 1728)))
+    (let cert_bh (call b_get_i64 h (const u64 1720)))
+    (let key_bh (call b_get_i64 h (const u64 1728)))
+    (let certf (if (ne cert_bh (const i64 0))
+      (call b_as_string cert_bh (const u64 0) (bytes.len cert_bh))
+      ""))
+    (let keyf (if (ne key_bh (const i64 0))
+      (call b_as_string key_bh (const u64 0) (bytes.len key_bh))
+      ""))
     (let bi (call tls_setup_server certf keyf "" tp tplen))
     (if (eq bi (const i64 0))
       (do (return (call err_internal)))
@@ -1796,25 +1812,35 @@
         (let rhi (call b_set_i64 h (add (const u64 576) (mul l0 (const u64 8))) rrh))
         (set l0 (add l0 (const u64 1)))))
     ;; local cid + reset token + odcid
-    (let lcid (if (gt (str.len scid) (const u64 0)) scid (call conn_rng_bytes (const u64 8))))
+    (let lcid_h (if (gt (str.len scid) (const u64 0)) (const i64 0) (call conn_rng_buf (const u64 8))))
+    (let lcid (if (eq lcid_h (const i64 0)) scid (call b_as_string lcid_h (const u64 0) (const u64 8))))
     (call conn_store_cid h (const u64 1408) (const u64 1416) lcid)
-    (let rtok (call conn_rng_bytes (const u64 16)))
+    (let rtok_h (call conn_rng_buf (const u64 16)))
+    (let rtok (call b_as_string rtok_h (const u64 0) (const u64 16)))
     (let rtn (call conn_store_bytes h (const u64 1544) rtok (const u64 16)))
+    (bytes.free rtok_h)
     (if (eq role (const u64 0))
       (do
-        (let od (if (gt (str.len dcid) (const u64 0)) dcid (call conn_rng_bytes (const u64 8))))
+        (let od_h (if (gt (str.len dcid) (const u64 0)) (const i64 0) (call conn_rng_buf (const u64 8))))
+        (let od (if (eq od_h (const i64 0)) dcid (call b_as_string od_h (const u64 0) (const u64 8))))
         (call conn_store_cid h (const u64 1472) (const u64 1480) od)
         (call conn_store_cid h (const u64 1440) (const u64 1448) od)
         (if (not (call conn_init_initial_ciphers h od))
-          (do (return (const i64 0)))
+          (do
+            (if (ne od_h (const i64 0)) (do (bytes.free od_h)) (do))
+            (if (ne lcid_h (const i64 0)) (do (bytes.free lcid_h)) (do))
+            (return (const i64 0)))
           (do))
+        (if (ne od_h (const i64 0)) (do (bytes.free od_h)) (do))
         (let tr (bytes.truncate ltp (const u64 0)))
         (call tp_encode_local ltp (const bool false) "" lcid "" "" (const u64 30000))
         (let tplen (bytes.len ltp))
         (let wlp (call b_set_u64 h (const u64 144) tplen))
         (let bi (call tls_setup_client sni alpn ca_file verify ltp tplen))
         (if (eq bi (const i64 0))
-          (do (return (const i64 0)))
+          (do
+            (if (ne lcid_h (const i64 0)) (do (bytes.free lcid_h)) (do))
+            (return (const i64 0)))
           (do))
         (let wbi (call b_set_i64 h (const u64 112) bi))
         (let wsd (call b_set_u64 h (const u64 152) (const u64 1)))
@@ -1825,6 +1851,7 @@
             (return h))
           (do)))
       (do))
+    (if (ne lcid_h (const i64 0)) (do (bytes.free lcid_h)) (do))
     (return h))
 
   (fn conn_contains_vn_v1
@@ -1843,7 +1870,7 @@
     (ret dp_res)
     (effects io alloc)
     (let role (call conn_role h))
-    (let hdr (call pkt_parse ds pos len lcid_len))
+    (let hdr (call pkt_parse_meta ds pos len lcid_len))
     (let hok (get hdr ok))
     (let endp (get hdr end_off))
     (let islong (get hdr is_long))
@@ -1851,14 +1878,16 @@
     (let isretry (get hdr is_retry))
     (let ver (get hdr version))
     (let ptype (get hdr ptype))
-    (let hdcid (get hdr dcid))
-    (let hscid (get hdr scid))
+    (let hdcid_off (get hdr dcid_off))
+    (let hdcid_len (get hdr dcid_len))
+    (let hscid_off (get hdr scid_off))
     (let hscidlen (get hdr scid_len))
+    (let htok_off (get hdr token_off))
+    (let htok_len (get hdr token_len))
     (let hstart (get hdr start))
     (let hend (get hdr end_off))
     (let hpn (get hdr pn_offset))
     (let hlong (get hdr is_long))
-    (let htok (get hdr token))
     (drop hdr)
     (if (not hok)
       (do (return (make dp_res (field stop (const bool true)) (field next pos) (field err (const u64 0)))))
@@ -1879,7 +1908,9 @@
       (do
         (if (and (eq role (const u64 1)) (ge len (const u64 1200)))
           (do
-            (let vn (call vn_build hdcid hscid))
+            (let vn_hdcid (str.slice ds hdcid_off hdcid_len))
+            (let vn_hscid (str.slice ds hscid_off hscidlen))
+            (let vn (call vn_build vn_hdcid vn_hscid))
             (let vh (call buf_from_string vn))
             (let wv (call b_set_i64 h (const u64 1280) vh))
             (let wvl (call b_set_u64 h (const u64 1288) (str.len vn))))
@@ -1905,12 +1936,14 @@
               (field dcid "") (field scid "") (field token "")) od))
             (if rok
               (do
+                (let rt_htok (str.slice ds htok_off htok_len))
+                (let rt_hscid (str.slice ds hscid_off hscidlen))
                 (let tok (call b_get_i64 h (const u64 1208)))
                 (let ttr (bytes.truncate tok (const u64 0)))
-                (let tap (bytes.append_str tok htok))
-                (let wtl (call b_set_u64 h (const u64 1216) (str.len htok)))
-                (call conn_store_cid h (const u64 1504) (const u64 1512) hscid)
-                (call conn_store_cid h (const u64 1440) (const u64 1448) hscid)
+                (let tap (bytes.append_str tok rt_htok))
+                (let wtl (call b_set_u64 h (const u64 1216) (str.len rt_htok)))
+                (call conn_store_cid h (const u64 1504) (const u64 1512) rt_hscid)
+                (call conn_store_cid h (const u64 1440) (const u64 1448) rt_hscid)
                 (let wr (call b_set_u64 h (const u64 1256) (const u64 1)))
                 (let wc (call b_set_u64 h (const u64 312) (const u64 0)))
                 (let wp (call b_set_u64 h (const u64 456) (const u64 0)))
@@ -1940,7 +1973,9 @@
     (if (and (eq role (const u64 1)) (and (eq lvl (const u64 0))
              (eq (call b_get_u64 h (const u64 152)) (const u64 0))))
       (do
-        (let ierr (call conn_server_init h hdcid hscid now))
+        (let si_hdcid (str.slice ds hdcid_off hdcid_len))
+        (let si_hscid (str.slice ds hscid_off hscidlen))
+        (let ierr (call conn_server_init h si_hdcid si_hscid now))
         (if (ne ierr (const u64 0))
           (do (return (make dp_res (field stop (const bool true)) (field next pos) (field err ierr))))
           (do)))
@@ -1948,7 +1983,9 @@
     (if (eq role (const u64 0))
       (do
         (if (and islong (and (not isretry) (gt hscidlen (const u64 0))))
-          (do (call conn_store_cid h (const u64 1440) (const u64 1448) hscid))
+          (do
+            (let cp_hscid (str.slice ds hscid_off hscidlen))
+            (call conn_store_cid h (const u64 1440) (const u64 1448) cp_hscid))
           (do)))
       (do))
     (let spc lvl)
@@ -2587,25 +2624,32 @@
       (do))
     (return sealed))
 
-  (fn conn_send
-    (params (h i64) (now u64))
-    (ret string)
+  (fn conn_send_buf
+    (params (h i64) (now u64) (out i64))
+    (ret u64)
     (effects io alloc)
-    (if (eq h (const i64 0)) (do (return "")) (do))
+    (if (eq h (const i64 0))
+      (do
+        (let z (bytes.truncate out (const u64 0)))
+        (return (const u64 0)))
+      (do))
+    (let tr0 (bytes.truncate out (const u64 0)))
     (call conn_handle_expiry h now)
-    ;; pending version negotiation response
     (let vnh (call b_get_i64 h (const u64 1280)))
     (if (ne vnh (const i64 0))
       (do
         (let vlen (call b_get_u64 h (const u64 1288)))
-        (let vs (call b_take_string vnh))
+        (let ap (call b_append_bytes out vnh (const u64 0) vlen))
         (bytes.free vnh)
         (let w (call b_set_i64 h (const u64 1280) (const i64 0)))
-        (return vs))
+        (return vlen))
       (do))
-    (if (ne (call b_get_u64 h (const u64 32)) (const u64 0)) (do (return "")) (do))
-    (if (ne (call b_get_u64 h (const u64 48)) (const u64 0)) (do (return "")) (do))
-    (let out (call buf_out (const u64 2048)))
+    (if (ne (call b_get_u64 h (const u64 32)) (const u64 0))
+      (do (return (const u64 0)))
+      (do))
+    (if (ne (call b_get_u64 h (const u64 48)) (const u64 0))
+      (do (return (const u64 0)))
+      (do))
     (let closingv (ne (call b_get_u64 h (const u64 40)) (const u64 0)))
     (if closingv
       (do
@@ -2621,31 +2665,38 @@
           (do
             (let slc (call conn_tx_build_space h cslot now out (const bool true)))
             (if (gt slc (const u64 0))
-              (do
-                (let sresc (call b_take_string out))
-                (bytes.free out)
-                (return sresc))
+              (do (return slc))
               (do)))
           (do))
-        (bytes.free out)
-        (return ""))
+        (return (const u64 0)))
       (do))
     (let sp (const u64 0))
     (let sent (const bool false))
     (let done (const bool false))
+    (let outlen (const u64 0))
     (while (and (not done) (lt sp (const u64 3)))
       (do
         (let tr (bytes.truncate out (const u64 0)))
         (let sll (call conn_tx_build_space h sp now out (const bool false)))
         (if (gt sll (const u64 0))
-          (do (set sent (const bool true)) (set done (const bool true)))
+          (do (set sent (const bool true)) (set done (const bool true)) (set outlen sll))
           (do))
         (set sp (add sp (const u64 1)))))
-    (if sent
+    (if sent (do (return outlen)) (do))
+    (return (const u64 0)))
+
+  (fn conn_send
+    (params (h i64) (now u64))
+    (ret string)
+    (effects io alloc)
+    (if (eq h (const i64 0)) (do (return "")) (do))
+    (let out (call buf_out (const u64 2048)))
+    (let n (call conn_send_buf h now out))
+    (if (gt n (const u64 0))
       (do
-        (let sresl (call b_take_string out))
+        (let s (call b_take_string out))
         (bytes.free out)
-        (return sresl))
+        (return s))
       (do))
     (bytes.free out)
     (return ""))
@@ -2796,6 +2847,53 @@
     (ret string)
     (effects io alloc)
     (return (call conn_load_cid h (const u64 1408) (const u64 1416))))
+
+  ;; Byte-buffer variants (avoid transient string allocations for C ABI use).
+  (fn conn_load_cid_into
+    (params (h i64) (len_off u64) (data_off u64) (out_h i64))
+    (ret u64)
+    (effects io alloc)
+    (let tr (bytes.truncate out_h (const u64 0)))
+    (let n (call b_get_u64 h len_off))
+    (if (eq n (const u64 0)) (do (return (const u64 0))) (do))
+    (let ap (call b_append_bytes out_h h data_off n))
+    (return n))
+
+  (fn conn_local_cid_into
+    (params (h i64) (out_h i64))
+    (ret u64)
+    (effects io alloc)
+    (return (call conn_load_cid_into h (const u64 1408) (const u64 1416) out_h)))
+
+  (fn conn_peer_cid_into
+    (params (h i64) (out_h i64))
+    (ret u64)
+    (effects io alloc)
+    (return (call conn_load_cid_into h (const u64 1440) (const u64 1448) out_h)))
+
+  (fn conn_tx_traffic_secret_into
+    (params (h i64) (lvl u64) (out_h i64))
+    (ret u64)
+    (effects io alloc)
+    (let tr (bytes.truncate out_h (const u64 0)))
+    (let c (call conn_tx_cipher h lvl))
+    (if (eq c (const i64 0)) (do (return (const u64 0))) (do))
+    (let sl (call b_get_u64 c (call o_sec_len)))
+    (if (eq sl (const u64 0)) (do (return (const u64 0))) (do))
+    (let ap (call b_append_bytes out_h c (call o_secret) sl))
+    (return sl))
+
+  (fn conn_rx_traffic_secret_into
+    (params (h i64) (lvl u64) (out_h i64))
+    (ret u64)
+    (effects io alloc)
+    (let tr (bytes.truncate out_h (const u64 0)))
+    (let c (call conn_rx_cipher h lvl))
+    (if (eq c (const i64 0)) (do (return (const u64 0))) (do))
+    (let sl (call b_get_u64 c (call o_sec_len)))
+    (if (eq sl (const u64 0)) (do (return (const u64 0))) (do))
+    (let ap (call b_append_bytes out_h c (call o_secret) sl))
+    (return sl))
 
   ;; Read-only access to the installed traffic secret for a level.  Used by
   ;; tests and differential tooling to construct synthetic protected packets.

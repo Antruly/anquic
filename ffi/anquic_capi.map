@@ -1,0 +1,6 @@
+{
+  global:
+    anq_*;
+  local:
+    *;
+};
