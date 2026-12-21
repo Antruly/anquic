@@ -488,6 +488,9 @@
     (if (eq lvl (const u64 1))
       (do (let wd1 (call b_set_u64 h (const u64 728) (const u64 1))))
       (do))
+    (if (eq lvl (const u64 2))
+      (do (let wd2 (call b_set_u64 h (const u64 736) (const u64 1))))
+      (do))
     (if (eq lvl (const u64 3))
       (do
         (let etc (call conn_tx_cipher h (const u64 3)))
@@ -514,7 +517,6 @@
         (let z2 (call b_set_u64 h (const u64 360) (const u64 0)))
         (let z3 (call b_set_u64 h (const u64 384) (const u64 0)))
         (let z4 (call b_set_u64 h (const u64 432) (const u64 0)))
-        (let z5 (call b_set_u64 h (const u64 552) (const u64 0)))
         (let z6 (call b_set_u64 h (const u64 672) (const u64 0))))
       (do))
     (if (eq lvl (const u64 1))
@@ -527,8 +529,35 @@
         (let z8 (call b_set_u64 h (const u64 368) (const u64 0)))
         (let z9 (call b_set_u64 h (const u64 392) (const u64 0)))
         (let za (call b_set_u64 h (const u64 440) (const u64 0)))
-        (let zb (call b_set_u64 h (const u64 560) (const u64 0)))
         (let zc (call b_set_u64 h (const u64 680) (const u64 0))))
+      (do))
+    ;; Drop per-space sent tracking / timers for discarded levels 0..2.
+    (if (le lvl (const u64 2))
+      (do
+        (let shd (call b_get_i64 h (add (const u64 528) (mul lvl (const u64 8)))))
+        (let cntd (call conn_arr_get h (const u64 552) lvl))
+        (let subd (const u64 0))
+        (let id (const u64 0))
+        (while (lt id cntd)
+          (do
+            (let offd (mul id (const u64 96)))
+            (let fld (call b_get_u64 shd (add offd (const u64 24))))
+            (if (and (ne (band fld (const u64 1)) (const u64 0))
+                     (and (eq (band fld (const u64 128)) (const u64 0))
+                          (eq (band fld (const u64 256)) (const u64 0))))
+              (do (set subd (add subd (call b_get_u64 shd (add offd (const u64 16))))))
+              (do))
+            (set id (add id (const u64 1)))))
+        (if (ne shd (const i64 0)) (do (let trd (bytes.truncate shd (const u64 0)))) (do))
+        (call conn_arr_set h (const u64 552) lvl (const u64 0))
+        (call conn_arr_set h (const u64 672) lvl (const u64 0))
+        (call conn_arr_set h (const u64 744) lvl (const u64 0))
+        (call conn_arr_set h (const u64 768) lvl (const u64 0))
+        (call conn_arr_set h (const u64 792) lvl (const u64 0))
+        (let bifd (call b_get_u64 h (const u64 864)))
+        (let nbfd (if (ge bifd subd) (sub bifd subd) (const u64 0)))
+        (let wbfd (call b_set_u64 h (const u64 864) nbfd))
+        (let wpc (call b_set_u64 h (const u64 856) (const u64 0))))
       (do))
     (return (const unit)))
 
@@ -955,7 +984,8 @@
             (if (eq role (const u64 1))
               (do
                 (let s1 (call b_set_u64 h (const u64 1104) (const u64 1)))
-                (let s2 (call b_set_u64 h (const u64 24) (const u64 1))))
+                (let s2 (call b_set_u64 h (const u64 24) (const u64 1)))
+                (call conn_discard_level h (const u64 1)))
               (do))
             (call conn_discard_level h (const u64 0))
             (call conn_early_on_handshake h)
@@ -1490,6 +1520,9 @@
     (params (h i64) (space u64))
     (ret bool)
     (effects io alloc)
+    (if (ne (call conn_arr_get h (const u64 720) space) (const u64 0))
+      (do (return (const bool false)))
+      (do))
     (let sh (call b_get_i64 h (add (const u64 528) (mul space (const u64 8)))))
     (let cnt (call conn_arr_get h (const u64 552) space))
     (let i (const u64 0))
@@ -1497,7 +1530,8 @@
     (while (and (not found) (lt i cnt))
       (do
         (let fl (call b_get_u64 sh (add (mul i (const u64 96)) (const u64 24))))
-        (if (ne (band fl (const u64 386)) (const u64 0))
+        (if (and (ne (band fl (const u64 2)) (const u64 0))
+                 (eq (band fl (const u64 384)) (const u64 0)))
           (do (set found (const bool true)))
           (do))
         (set i (add i (const u64 1)))))
@@ -1510,7 +1544,9 @@
     (let i (const u64 0))
     (while (lt i (const u64 3))
       (do
-        (call conn_arr_set h (const u64 768) i (const u64 0))
+        (if (eq (call conn_arr_get h (const u64 720) i) (const u64 0))
+          (do (call conn_arr_set h (const u64 768) i (const u64 0)))
+          (do))
         (set i (add i (const u64 1)))))
     (let pc (call b_get_u64 h (const u64 856)))
     (let backoff (const u64 1))
@@ -3214,6 +3250,39 @@
     (return (call conn_dec_result (const bool true) (const bool false) (const u64 0)
               pn pt_off pt_len kp_op)))
 
+  (fn conn_dup_mark_ack
+    (params (h i64) (spc u64) (sch i64) (pt_off u64) (pt_len u64) (pkind u64))
+    (ret unit)
+    (effects io alloc)
+    ;; A duplicate ack-eliciting packet still needs an ACK: a lost ACK
+    ;; would otherwise deadlock retransmission until the sender gives up.
+    (let dup_pt (call b_as_string sch pt_off pt_len))
+    (let dfo (const u64 0))
+    (let dael (const bool false))
+    (let df_err (const u64 0))
+    (while (and (eq df_err (const u64 0)) (lt dfo pt_len))
+      (do
+        (let dfi (call frame_parse dup_pt dfo pt_len))
+        (if (not (get dfi ok))
+          (do (set df_err (get dfi err)) (drop dfi))
+          (do
+            (let dft (get dfi ftype))
+            (let dfn (get dfi next))
+            (if (not (call frame_allowed dft pkind))
+              (do (set df_err (call err_protocol_violation)))
+              (do
+                (if (call frame_ack_eliciting dft)
+                  (do (set dael (const bool true)))
+                  (do))
+                (if (le dfn dfo)
+                  (do (set df_err (call err_frame_encoding)))
+                  (do (set dfo dfn)))))
+            (drop dfi)))))
+    (if (and dael (eq (call b_get_u64 h (const u64 48)) (const u64 0)))
+      (do (call conn_arr_set h (const u64 672) spc (const u64 1)))
+      (do))
+    (return (const unit)))
+
   (fn conn_process_packet
     (params (h i64) (orig string) (orig_base u64)
             (ds string) (pos u64) (len u64) (lcid_len u64) (now u64))
@@ -3375,7 +3444,9 @@
       (do (let wlz (call b_set_u64 h (const u64 4840) (const u64 0)))))
     (let added (call conn_rx_track_add h spc pn))
     (if (not added)
-      (do (return (make dp_res (field stop (const bool false)) (field next endp) (field err (const u64 0)))))
+      (do
+        (call conn_dup_mark_ack h spc sch pt_off pt_len pkind)
+        (return (make dp_res (field stop (const bool false)) (field next endp) (field err (const u64 0)))))
       (do))
     (if (or (eq hasr (const u64 0)) (gt pn lrec))
       (do
@@ -3510,8 +3581,9 @@
       (do
         (let off (mul i (const u64 96)))
         (let fl (call b_get_u64 sh (add off (const u64 24))))
-        (if (eq (band fl (const u64 384)) (const u64 0))
+        (if (eq (band fl (const u64 524672)) (const u64 0))
           (do
+            (let wpf (call b_set_u64 sh (add off (const u64 24)) (bor fl (const u64 524288))))
             (if (ne (band fl (const u64 4)) (const u64 0))
               (do
                 (let co (call b_get_u64 sh (add off (const u64 32))))
@@ -3537,8 +3609,7 @@
               (do))
             (if (ne (band fl (const u64 1024)) (const u64 0))
               (do (let w2c (call b_set_u64 h (const u64 3616) (const u64 1))))
-              (do))
-            (set i cnt))
+              (do)))
           (do))
         (set i (add i (const u64 1)))))
     (return (const unit)))
