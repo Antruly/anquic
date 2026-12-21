@@ -783,6 +783,41 @@ anquic_gcm_precompute_tail(AnqFastCtx *fc, AnqGcmCtx *g, uint64_t plain_len,
   return 1;
 }
 
+/* Batch the four counter blocks of a 64-byte payload plus the deferred J0
+ * block (EK0) into one OpenSSL AES-ECB call.  `ks[0..63]` receives the
+ * payload keystream blocks and `ks[64..79]` receives EK0. */
+static inline __attribute__((always_inline)) void
+anquic_ecb_ks5(AnqFastCtx *fc, const uint8_t yi[16], const uint8_t j0[16],
+               uint8_t ks[80]) {
+  __m128i base = _mm_loadu_si128((const __m128i *)yi);
+  _mm_storeu_si128((__m128i *)ks, base);
+  if (__builtin_expect(yi[15] <= 252, 1)) {
+    __m128i one = _mm_slli_si128(_mm_cvtsi32_si128(1), 15);
+    __m128i v = base;
+    v = _mm_add_epi8(v, one);
+    _mm_storeu_si128((__m128i *)(ks + 16), v);
+    v = _mm_add_epi8(v, one);
+    _mm_storeu_si128((__m128i *)(ks + 32), v);
+    v = _mm_add_epi8(v, one);
+    _mm_storeu_si128((__m128i *)(ks + 48), v);
+  } else {
+    __m128i head = _mm_and_si128(base, _mm_set_epi32(0, -1, -1, -1));
+    uint32_t cbe;
+    memcpy(&cbe, yi + 12, 4);
+    uint32_t c = __builtin_bswap32(cbe);
+#define ANQ_FILL_KS5(I) do { \
+      uint32_t v = __builtin_bswap32(c + (uint32_t)(I)); \
+      __m128i cv = _mm_slli_si128(_mm_cvtsi32_si128((int)v), 12); \
+      _mm_storeu_si128((__m128i *)(ks + (I) * 16), _mm_or_si128(head, cv)); \
+    } while (0)
+    ANQ_FILL_KS5(1); ANQ_FILL_KS5(2); ANQ_FILL_KS5(3);
+#undef ANQ_FILL_KS5
+  }
+  _mm_storeu_si128((__m128i *)(ks + 64),
+                   _mm_loadu_si128((const __m128i *)j0));
+  aesni_ecb_encrypt(ks, ks, 80, &fc->aes, 1);
+}
+
 /* Generic tail handling, kept out of line so the common fast paths have a
  * small register/stack footprint.  All AES blocks and GHASH multiplications
  * are OpenSSL routines; this function also encrypts the deferred EK0 block
@@ -901,6 +936,57 @@ anquic_gcm_tail_finish(AnqFastCtx *fc, AnqGcmCtx *g, const uint8_t *src,
       anquic_gcm_emit_tag(
           g, pre_ks ? (pre_ks + 16) : (const uint8_t *)g->EKi, tag);
     }
+  } else if (tail_len == 64) {
+    uint8_t *buf = work;
+    uint8_t ksbuf[80];
+    const uint8_t *ks;
+    if (pre_ks) {
+      ks = pre_ks;
+    } else {
+      anquic_ecb_ks5(fc, (const uint8_t *)g->Yi, (const uint8_t *)g->EKi,
+                     ksbuf);
+      ks = ksbuf;
+    }
+#if defined(__AVX2__)
+    if (enc) {
+      for (size_t b = 0; b < 4; b += 2) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + b * 16));
+        __m256i k = _mm256_loadu_si256((const __m256i *)(ks + b * 16));
+        __m256i o = _mm256_xor_si256(v, k);
+        _mm256_storeu_si256((__m256i *)(dst + b * 16), o);
+        _mm256_storeu_si256((__m256i *)(buf + b * 16), o);
+      }
+    } else {
+      for (size_t b = 0; b < 4; b += 2) {
+        __m256i c = _mm256_loadu_si256((const __m256i *)(src + b * 16));
+        __m256i k = _mm256_loadu_si256((const __m256i *)(ks + b * 16));
+        _mm256_storeu_si256((__m256i *)(buf + b * 16), c);
+        _mm256_storeu_si256((__m256i *)(dst + b * 16),
+                            _mm256_xor_si256(c, k));
+      }
+    }
+#else
+    if (enc) {
+      for (size_t b = 0; b < 4; b++) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(src + b * 16));
+        __m128i k = _mm_loadu_si128((const __m128i *)(ks + b * 16));
+        __m128i o = _mm_xor_si128(v, k);
+        _mm_storeu_si128((__m128i *)(dst + b * 16), o);
+        _mm_storeu_si128((__m128i *)(buf + b * 16), o);
+      }
+    } else {
+      for (size_t b = 0; b < 4; b++) {
+        __m128i c = _mm_loadu_si128((const __m128i *)(src + b * 16));
+        __m128i k = _mm_loadu_si128((const __m128i *)(ks + b * 16));
+        _mm_storeu_si128((__m128i *)(buf + b * 16), c);
+        _mm_storeu_si128((__m128i *)(dst + b * 16), _mm_xor_si128(c, k));
+      }
+    }
+#endif
+    _mm_storeu_si128((__m128i *)(buf + 64),
+                     _mm_set_epi64x((long long)cb, (long long)ab));
+    g->ghash(g->Xi, g->Htable, buf, 80);
+    anquic_gcm_emit_tag(g, ks + 64, tag);
   } else if (tail_len > 64 && tail_len < 80) {
     size_t rem = tail_len - 64;
     uint8_t *buf = work;
@@ -1310,35 +1396,55 @@ static inline __attribute__((always_inline)) int anquic_seal_apply_direct(
   return 1;
 }
 
-/* Common 8-byte-DCID, 4-byte-PN, offset-0 fast paths.  aad_len is a
- * compile-time constant in each helper, so the GCM AAD mask, length block
- * and header-protection constants fold into the hot path. */
+/* Common 8-byte-DCID, offset-0 fast paths.  aad_len is a compile-time
+ * constant in each specialization, so the GCM AAD mask, length block and
+ * header-protection constants fold into the hot path. */
 int32_t anquic_seal_short8_fast(int64_t cipher_h, int64_t pn_i, int64_t pkt_h,
                                 int64_t dcid_le, int64_t first_len,
                                 int64_t payload_h) {
   /* wire.seal_short supplies valid bytes handles, an initialized cipher
-   * handle, and first_len = first_byte | (pt_len << 8). */
+   * handle, pn_len in 1..4 encoded in the first byte, and
+   * first_len = first_byte | (pt_len << 8). */
   AnqShimBytesHdr *pkt = (AnqShimBytesHdr *)(uintptr_t)pkt_h;
   AnqShimBytesHdr *ph = (AnqShimBytesHdr *)(uintptr_t)payload_h;
   AnqShimBytesHdr *ch = (AnqShimBytesHdr *)(uintptr_t)cipher_h;
   uint64_t fl = (uint64_t)first_len;
   uint64_t first = fl & 0xff;
   uint64_t pt_len = fl >> 8;
-  if (pt_len > (uint64_t)ph->len) return 0;
-  uint64_t total = pt_len + 29;
+  uint64_t pn_len = (first & 3) + 1;
+  if (pt_len > (uint64_t)ph->len || pt_len + pn_len < 4) return 0;
+  uint64_t total = pt_len + 25 + pn_len;
   if (pkt->len != 0 || (uint64_t)pkt->cap < total) return 0;
   AnqFastCtx *fc;
   memcpy(&fc, ch->data + ANQ_CIPHER_FAST, sizeof(fc));
   if (!fc) return 0;
   uint8_t *p = pkt->data;
-  p[0] = (uint8_t)first;
   uint64_t dw = (uint64_t)dcid_le;
+  uint64_t pn = (uint64_t)pn_i;
+  p[0] = (uint8_t)first;
   memcpy(p + 1, &dw, 8);
-  uint32_t be = __builtin_bswap32((uint32_t)pn_i);
-  memcpy(p + 9, &be, 4);
-  if (!anquic_seal_apply_direct(fc, pkt, (uint64_t)pn_i, 13, ph->data, pt_len,
-                                4, 0))
-    return 0;
+  if (pn_len == 4) {
+    uint32_t be = __builtin_bswap32((uint32_t)pn);
+    memcpy(p + 9, &be, 4);
+    if (!anquic_seal_apply_direct(fc, pkt, pn, 13, ph->data, pt_len, 4, 0))
+      return 0;
+  } else if (pn_len == 2) {
+    p[9] = (uint8_t)(pn >> 8);
+    p[10] = (uint8_t)pn;
+    if (!anquic_seal_apply_direct(fc, pkt, pn, 11, ph->data, pt_len, 2, 0))
+      return 0;
+  } else {
+    if (pn_len == 1) {
+      p[9] = (uint8_t)pn;
+    } else {
+      p[9] = (uint8_t)(pn >> 16);
+      p[10] = (uint8_t)(pn >> 8);
+      p[11] = (uint8_t)pn;
+    }
+    if (!anquic_seal_apply_direct(fc, pkt, pn, 9 + pn_len, ph->data, pt_len,
+                                  pn_len, 0))
+      return 0;
+  }
   return (int32_t)total;
 }
 
@@ -1611,7 +1717,7 @@ static inline __attribute__((always_inline)) int32_t
 anquic_open_shape_impl(AnqShimBytesHdr *pkt, AnqShimBytesHdr *ch,
                        uint64_t end_off, int64_t largest_i,
                        int32_t has_largest, uint64_t pn_off, int is_long,
-                       uint64_t aad_len) {
+                       uint64_t aad_len4) {
   if (pn_off > end_off || end_off - pn_off < 20) return 0;
   uint64_t cap = (uint64_t)pkt->cap, len = (uint64_t)pkt->len;
   if (__builtin_expect(end_off > cap || len == 0, 0)) return 0;
@@ -1625,23 +1731,49 @@ anquic_open_shape_impl(AnqShimBytesHdr *pkt, AnqShimBytesHdr *ch,
                    ((uint64_t)mask[0] &
                     (0x1fULL - ((uint64_t)(uint32_t)is_long << 4)));
   uint64_t pn_len = (first & 3) + 1;
-  if (__builtin_expect(pn_len != 4, 0)) return -1;
-  if (pn_off + 4 > len) return 0;
+  if (pn_off + pn_len > len) return 0;
   pd[0] = (uint8_t)first;
-  uint32_t v, m;
-  memcpy(&v, pd + pn_off, 4);
-  memcpy(&m, mask + 1, 4);
-  v ^= m;
-  memcpy(pd + pn_off, &v, 4);
-  uint64_t trunc = __builtin_bswap32(v);
-  uint64_t pn = anquic_reconstruct_pn(trunc, 4, largest_i, has_largest);
-  uint64_t ct_len = end_off - aad_len;
-  int64_t clen = anquic_gcm_open_fast(fc, pkt, pn, 0, aad_len, aad_len,
-                                      ct_len);
+  uint8_t *pnb = pd + pn_off;
+  uint64_t trunc = 0;
+  if (pn_len == 4) {
+    uint32_t v, m;
+    memcpy(&v, pnb, 4);
+    memcpy(&m, mask + 1, 4);
+    v ^= m;
+    memcpy(pnb, &v, 4);
+    trunc = __builtin_bswap32(v);
+  } else if (pn_len == 2) {
+    uint16_t v, m;
+    memcpy(&v, pnb, 2);
+    memcpy(&m, mask + 1, 2);
+    v ^= m;
+    memcpy(pnb, &v, 2);
+    trunc = (uint64_t)__builtin_bswap16(v);
+  } else {
+    for (uint64_t i = 0; i < pn_len; i++) {
+      uint8_t b = (uint8_t)(pnb[i] ^ mask[1 + i]);
+      pnb[i] = b;
+      trunc = (trunc << 8) | b;
+    }
+  }
+  uint64_t pn = anquic_reconstruct_pn(trunc, pn_len, largest_i, has_largest);
+  int64_t clen;
+  if (pn_len == 4) {
+    uint64_t ct_len = end_off - aad_len4;
+    clen = anquic_gcm_open_fast(fc, pkt, pn, 0, aad_len4, aad_len4, ct_len);
+  } else if (pn_len == 2) {
+    uint64_t aad_len = pn_off + 2;
+    uint64_t ct_len = end_off - aad_len;
+    clen = anquic_gcm_open_fast(fc, pkt, pn, 0, aad_len, aad_len, ct_len);
+  } else {
+    uint64_t aad_len = pn_off + pn_len;
+    uint64_t ct_len = end_off - aad_len;
+    clen = anquic_gcm_open_fast(fc, pkt, pn, 0, aad_len, aad_len, ct_len);
+  }
   if (clen < 0) return 0;
   uint8_t *res = ch->data + 256;
   uint64_t w0 = pn;
-  uint64_t w1 = ((uint64_t)clen << 32) | (first << 8) | 4;
+  uint64_t w1 = ((uint64_t)clen << 32) | (first << 8) | pn_len;
   memcpy(res, &w0, 8);
   memcpy(res + 8, &w1, 8);
   return 1;

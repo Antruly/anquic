@@ -1242,7 +1242,7 @@
     (if (and (eq (str.len dcid) (const u64 8)) (ne payload_h out_h))
       (do
         (let dw (str.load_u64_le_unchecked dcid (const u64 0)))
-        (if (and (eq pn_len (const u64 4)) (eq payload_off (const u64 0)))
+        (if (eq payload_off (const u64 0))
           (do
             (let flen1 (bor f1 (shl payload_len (const u64 8))))
             (let ff (call cipher_seal_short8_fast cipher_h pn out_h dw flen1 payload_h))
