@@ -31,7 +31,7 @@ ANL_OSSL_LIBS := $(OSSL_STATIC_LIBDIR)/libssl.a $(OSSL_STATIC_LIBDIR)/libcrypto.
 NGTCP2_INC := -I$(NGTCP2_DIR)/lib -I$(NGTCP2_DIR)/lib/includes -I$(NGTCP2_DIR)/crypto -I$(NGTCP2_DIR)/crypto/includes -I$(NGTCP2_BUILD) -I$(NGTCP2_BUILD)/lib/includes
 NGTCP2_LIBS := $(NGTCP2_BUILD)/lib/libngtcp2.a $(NGTCP2_BUILD)/crypto/ossl/libngtcp2_crypto_ossl.a
 
-.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench lib capi-test capi-bench udp-harness udp-test clean
+.PHONY: all prepare check build build-baseline test diff-test session-test split-test fuzz-test oracle bench bench-features lib capi-test capi-bench udp-harness udp-test clean
 
 all: build
 
@@ -44,7 +44,7 @@ define build_anl
 endef
 
 TEST_ANL := tests/logic_test.anl tests/vectors_test.anl tests/conn_test.anl tests/split_test.anl tests/fuzz_test.anl tests/oracle_tool.anl tests/feature_test.anl
-BENCH_ANL := tests/bench/bench_anquic.anl
+BENCH_ANL := tests/bench/bench_anquic.anl tests/bench/bench_features.anl
 
 check: $(SRCS) $(TEST_ANL)
 	@mkdir -p $(BUILD)
@@ -52,10 +52,10 @@ check: $(SRCS) $(TEST_ANL)
 	  echo "check $$f"; \
 	  $(ANLANGC) ffi-emit-llvm $(ABI) $(BINDING) "$$f" "$(BUILD)/check.ll" || exit 1; \
 	done
-	@if [ -f $(BENCH_ANL) ]; then \
-	  echo "check $(BENCH_ANL)"; \
-	  $(ANLANGC) ffi-emit-llvm $(ABI) $(BINDING) $(BENCH_ANL) "$(BUILD)/check.ll" || exit 1; \
-	fi
+	@for f in $(BENCH_ANL); do \
+	  echo "check $$f"; \
+	  $(ANLANGC) ffi-emit-llvm $(ABI) $(BINDING) "$$f" "$(BUILD)/check.ll" || exit 1; \
+	done
 	@rm -f $(BUILD)/check.ll
 
 build: prepare $(BUILD)/anquic $(BUILD)/vectors_test $(BUILD)/logic_test $(BUILD)/conn_test $(BUILD)/split_test $(BUILD)/fuzz_test $(BUILD)/oracle_tool $(BUILD)/feature_test
@@ -120,6 +120,12 @@ $(BUILD)/bench_anquic: tests/bench/bench_anquic.anl $(SRCS) $(FFI_DEPS) | prepar
 $(BUILD)/bench_anquic_baseline: tests/bench/bench_anquic.anl $(SRCS) $(FFI_DEPS) | prepare
 	$(ANLANGC) --cpu baseline ffi-emit-llvm $(ABI) $(BINDING) tests/bench/bench_anquic.anl $(BUILD)/bench_anquic_baseline.ll
 	$(CLANG) $(BASELINE_FLAGS) $(BUILD)/bench_anquic_baseline.ll $(BRIDGE) $(SHIM) $(OSSL_INC) $(ANL_OSSL_LIBS) -o $@
+
+$(BUILD)/bench_features: tests/bench/bench_features.anl $(SRCS) $(FFI_DEPS) | prepare
+	$(call build_anl,tests/bench/bench_features.anl,$@,$(NATIVE_FLAGS))
+
+bench-features: $(BUILD)/bench_features
+	./tests/bench/run_feature_bench.sh
 
 $(BUILD)/bench_ngtcp2: tests/bench/bench_ngtcp2.c | prepare
 	$(CC) -O3 $(NGTCP2_INC) $(OSSL_INC) tests/bench/bench_ngtcp2.c $(NGTCP2_LIBS) $(OSSL_LIBDIRS) -lssl -lcrypto -lm -o $@

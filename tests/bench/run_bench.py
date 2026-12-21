@@ -84,6 +84,11 @@ def main():
         print("bench: no benchmark binaries; run make bench-build first")
         return 1
 
+    def loadavg():
+        with open("/proc/loadavg") as f:
+            return " ".join(f.read().split()[:3])
+
+    load0 = loadavg()
     # Warmup (discarded).
     for name, path in avail:
         one_run(path)
@@ -110,7 +115,9 @@ def main():
                 w: statistics.median(pass_samples[name][w]) for w, _, _ in WORKLOADS
             })
 
+    load1 = loadavg()
     lines = []
+    lines.append(f"# host load: {load0} -> {load1}")
     lines.append(f"# anquic vs ngtcp2 benchmark (repeats={repeats}, rounds={rounds}, "
                  f"samples={repeats*rounds})")
     lines.append("# host cpu pinned to core 0" + (" via taskset" if TASKSET else " (taskset unavailable)"))
