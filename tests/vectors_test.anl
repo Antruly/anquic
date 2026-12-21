@@ -49,6 +49,23 @@
       (and (get op ok) (eq (get op pn) (const u64 4660))))
     (call chk (str.concat kname " open payload") (str.eq (get op plaintext) payload))
     (drop op)
+    ;; 64-byte payload with a 4-byte PN exercises the batched short-packet
+    ;; AES-ECB tail path.
+    (let p64 (call buf_from_string "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+    (let out64 (call buf_out (const u64 128)))
+    (let n64 (call seal_short out64 dcid (const u64 12345) (const u64 4)
+               (const bool false) (const bool false) p64 (const u64 0)
+               (const u64 64) tx))
+    (let raw64 (call b_slice_to_string out64 (const u64 0) n64))
+    (let h64 (call pkt_parse_short raw64 (const u64 0) n64 (const u64 8)))
+    (let op64 (call pkt_open_str raw64 (const u64 0) n64 h64 rx (const u64 0) (const bool false)))
+    (call chk (str.concat kname " 64-byte payload")
+      (and (get op64 ok)
+           (and (eq (get op64 pn) (const u64 12345))
+                (str.eq (get op64 plaintext) "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))))
+    (drop op64)
+    (bytes.free out64)
+    (bytes.free p64)
     ;; Tampered authentication tag must be rejected.
     (let bb (call buf_from_string raw))
     (let last (call b_get_u8 bb (sub n (const u64 1))))

@@ -203,7 +203,7 @@ anq_conn_free(c);
 OpenSSL 3.5.9。所有差异均在 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) 中
 分类并附 RFC 引用。
 
-- `tests/vectors_test.anl` — **48** 条断言：RFC 9001 Appendix A.1–A.5 逐字节
+- `tests/vectors_test.anl` — **51** 条断言：RFC 9001 Appendix A.1–A.5 逐字节
   向量；AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305 的 AEAD/HP/Key Update
   往返与篡改拒绝。
 - `tests/logic_test.anl` — **103** 条断言：RFC 9000 varint/PN 示例、ngtcp2

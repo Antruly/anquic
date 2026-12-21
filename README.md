@@ -217,7 +217,7 @@ Reference behavior is ngtcp2 1.28.0 (`libngtcp2` + `libngtcp2_crypto_ossl`)
 with OpenSSL 3.5.9.  Every observed difference is classified with RFC
 citations in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).
 
-- `tests/vectors_test.anl` — **48** assertions: RFC 9001 Appendix A.1–A.5
+- `tests/vectors_test.anl` — **51** assertions: RFC 9001 Appendix A.1–A.5
   byte-for-byte vectors, AEAD/HP/key-update round-trips for AES-128-GCM,
   AES-256-GCM, and ChaCha20-Poly1305, tamper rejection.
 - `tests/logic_test.anl` — **103** assertions: RFC 9000 varint/PN examples,

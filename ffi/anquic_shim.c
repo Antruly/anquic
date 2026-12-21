@@ -100,7 +100,42 @@ int32_t anquic_buf_append(int64_t dst, int64_t src, int64_t src_off_i,
   if (d->len < 0 || (uint64_t)d->cap < (uint64_t)d->len ||
       (uint64_t)d->cap - (uint64_t)d->len < n)
     return 0;
-  if (n) memmove(d->data + d->len, s->data + off, (size_t)n);
+  if (n) {
+    uint8_t *dp = d->data + d->len;
+    const uint8_t *sp = s->data + off;
+    size_t len = (size_t)n;
+    uintptr_t dpa = (uintptr_t)dp, spa = (uintptr_t)sp;
+    if (len <= 128 && (dpa + len <= spa || spa + len <= dpa)) {
+      size_t i = 0;
+#if defined(__x86_64__)
+      for (; i + 16 <= len; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(sp + i));
+        _mm_storeu_si128((__m128i *)(dp + i), v);
+      }
+#endif
+      if (i + 8 <= len) {
+        uint64_t v;
+        memcpy(&v, sp + i, 8);
+        memcpy(dp + i, &v, 8);
+        i += 8;
+      }
+      if (i + 4 <= len) {
+        uint32_t v;
+        memcpy(&v, sp + i, 4);
+        memcpy(dp + i, &v, 4);
+        i += 4;
+      }
+      if (i + 2 <= len) {
+        uint16_t v;
+        memcpy(&v, sp + i, 2);
+        memcpy(dp + i, &v, 2);
+        i += 2;
+      }
+      if (i < len) dp[i] = sp[i];
+    } else {
+      memmove(dp, sp, len);
+    }
+  }
   d->len += (int64_t)n;
   return 1;
 }
@@ -818,6 +853,48 @@ anquic_ecb_ks5(AnqFastCtx *fc, const uint8_t yi[16], const uint8_t j0[16],
   aesni_ecb_encrypt(ks, ks, 80, &fc->aes, 1);
 }
 
+/* XOR a 64-byte input with a keystream, storing the result to both the
+ * packet destination and the GHASH scratch buffer. */
+static inline __attribute__((always_inline)) void
+anquic_xor64_dual(const uint8_t *src, uint8_t *dst, uint8_t *buf,
+                  const uint8_t *ks) {
+#if defined(__AVX2__)
+  for (size_t b = 0; b < 4; b += 2) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(src + b * 16));
+    __m256i k = _mm256_loadu_si256((const __m256i *)(ks + b * 16));
+    __m256i o = _mm256_xor_si256(v, k);
+    _mm256_storeu_si256((__m256i *)(dst + b * 16), o);
+    _mm256_storeu_si256((__m256i *)(buf + b * 16), o);
+  }
+#else
+  for (size_t b = 0; b < 4; b++) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(src + b * 16));
+    __m128i k = _mm_loadu_si128((const __m128i *)(ks + b * 16));
+    __m128i o = _mm_xor_si128(v, k);
+    _mm_storeu_si128((__m128i *)(dst + b * 16), o);
+    _mm_storeu_si128((__m128i *)(buf + b * 16), o);
+  }
+#endif
+}
+
+/* XOR a 64-byte keystream into four 16-byte blocks. */
+static inline __attribute__((always_inline)) void
+anquic_xor64(const uint8_t *src, uint8_t *dst, const uint8_t *ks) {
+#if defined(__AVX2__)
+  for (size_t b = 0; b < 4; b += 2) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(src + b * 16));
+    __m256i k = _mm256_loadu_si256((const __m256i *)(ks + b * 16));
+    _mm256_storeu_si256((__m256i *)(dst + b * 16), _mm256_xor_si256(v, k));
+  }
+#else
+  for (size_t b = 0; b < 4; b++) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(src + b * 16));
+    __m128i k = _mm_loadu_si128((const __m128i *)(ks + b * 16));
+    _mm_storeu_si128((__m128i *)(dst + b * 16), _mm_xor_si128(v, k));
+  }
+#endif
+}
+
 /* Generic tail handling, kept out of line so the common fast paths have a
  * small register/stack footprint.  All AES blocks and GHASH multiplications
  * are OpenSSL routines; this function also encrypts the deferred EK0 block
@@ -1073,6 +1150,32 @@ anquic_gcm_open_fast(AnqFastCtx *fc, AnqShimBytesHdr *pkt, uint64_t pn,
   uint64_t clen = ct_len - 16;
   AnqGcmCtx *g = (AnqGcmCtx *)fc->gcm;
   uint8_t *ct = pkt->data + ct_abs;
+  uint8_t tag[16];
+  if (clen == 64) {
+    /* Common 1-RTT payload: start the batched OpenSSL AES-ECB keystream
+     * call before the AAD GHASH, then hash the ciphertext and XOR the
+     * plaintext back so the independent AES and GHASH work overlaps. */
+    anquic_gcm_prepare_nonce(fc, g, pn);
+    uint8_t ks[80];
+    anquic_ecb_ks5(fc, (const uint8_t *)g->Yi, (const uint8_t *)g->EKi, ks);
+    anquic_gcm_prepare_aad(g, pkt->data + base, (size_t)aad_len);
+    uint8_t work[96];
+    anquic_copy_blocks(work, ct, 64);
+    uint64_t ab = __builtin_bswap64(aad_len << 3);
+    uint64_t cb = __builtin_bswap64(64ULL << 3);
+    _mm_storeu_si128((__m128i *)(work + 64),
+                     _mm_set_epi64x((long long)cb, (long long)ab));
+    g->ghash(g->Xi, g->Htable, work, 80);
+    anquic_xor64(work, ct, ks);
+    anquic_gcm_emit_tag(g, ks + 64, tag);
+    uint64_t a0, a1, b0, b1;
+    memcpy(&a0, tag, 8);
+    memcpy(&a1, tag + 8, 8);
+    memcpy(&b0, ct + 64, 8);
+    memcpy(&b1, ct + 72, 8);
+    if (((a0 ^ b0) | (a1 ^ b1)) != 0) return -1;
+    return 64;
+  }
   size_t done = 0;
   uint8_t work[96];
   const uint8_t *tks = NULL;
@@ -1085,7 +1188,6 @@ anquic_gcm_open_fast(AnqFastCtx *fc, AnqShimBytesHdr *pkt, uint64_t pn,
   } else {
     anquic_gcm_prepare(fc, g, pn, pkt->data + base, (size_t)aad_len);
   }
-  uint8_t tag[16];
   size_t tail_len = (size_t)clen - done;
   anquic_gcm_tail_finish(fc, g, ct + done, ct + done, tail_len, 0,
                          aad_len, clen, tag, work, tks);
@@ -1373,6 +1475,19 @@ static inline __attribute__((always_inline)) int anquic_seal_apply_direct(
      * overlap the PCLMUL tail work. */
     anquic_gcm_tail_finish(fc, g, src + done, dst + done, (size_t)pt_len - done,
                            1, aad_len, pt_len, dst + pt_len, work, tks);
+    anquic_fast_hp_mask(fc, dst + (4 - pn_len), mask);
+  } else if (pt_len == 64) {
+    anquic_gcm_prepare_nonce(fc, g, pn);
+    uint8_t ks[80];
+    anquic_ecb_ks5(fc, (const uint8_t *)g->Yi, (const uint8_t *)g->EKi, ks);
+    anquic_gcm_prepare_aad(g, pkt->data, (size_t)aad_len);
+    anquic_xor64_dual(src, dst, work, ks);
+    uint64_t ab = __builtin_bswap64(aad_len << 3);
+    uint64_t cb = __builtin_bswap64(64ULL << 3);
+    _mm_storeu_si128((__m128i *)(work + 64),
+                     _mm_set_epi64x((long long)cb, (long long)ab));
+    g->ghash(g->Xi, g->Htable, work, 80);
+    anquic_gcm_emit_tag(g, ks + 64, dst + 64);
     anquic_fast_hp_mask(fc, dst + (4 - pn_len), mask);
   } else {
     anquic_gcm_prepare(fc, g, pn, pkt->data, (size_t)aad_len);
