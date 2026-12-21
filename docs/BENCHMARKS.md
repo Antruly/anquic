@@ -81,6 +81,29 @@ workload bytes and iteration counts are unchanged.
 
 ## Results (median / min over 45 samples)
 
+Sixth-round 3×15 run on the ANQ-1..4 feature-complete tree (UTC
+2026-12-21, shared host load average 7.34/7.41/7.43 → 7.10/7.35/7.41; the
+workload definitions, iteration counts and alternating protocol are unchanged
+from earlier rounds):
+
+| Metric | ngtcp2 `-O3` | ngtcp2 `-O3 -march=native` | anquic native | anquic baseline | anquic-native / ngtcp2-native | anquic-native / ngtcp2-O3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pkt_parse_1rtt` (ns/pkt) | 209.53 / 175.86 | 215.62 / 181.18 | 73.42 / 62.21 | 75.27 / 62.45 | 2.94x | 2.85x |
+| `pkt_build_1rtt` (ns/pkt) | 172.20 / 140.86 | 170.88 / 139.40 | 52.21 / 43.53 | 51.31 / 42.88 | 3.27x | 3.30x |
+| `frame_parse_stream` (ns/frame) | 21.86 / 17.81 | 19.89 / 15.03 | 8.25 / 7.20 | 8.47 / 6.94 | 2.41x | 2.65x |
+| `initial_handshake` (ns/op) | 906.70 / 773.45 | 912.74 / 756.58 | 584.21 / 488.95 | 592.62 / 489.82 | 1.56x | 1.55x |
+| `hkdf_expand_label` (ns/op) | 1554.55 / 1301.96 | 1568.54 / 1302.71 | 192.19 / 158.98 | 192.67 / 160.56 | 8.16x | 8.09x |
+| `stream_reassembly` (MB/s) | 8700.33 / 6061.99 | 8792.41 / 5722.17 | 22984.65 / 15490.23 | 23705.38 / 19933.77 | 2.61x | 2.64x |
+| `ack_process` (ns/op) | 2017.27 / 1726.41 | 2041.73 / 1713.44 | 548.97 / 457.69 | 555.11 / 456.66 | 3.72x | 3.67x |
+| `session_throughput` (MB/s) | 1259.57 / 682.19 | 1277.33 / 735.59 | 2002.62 / 1203.14 | 2012.04 / 1229.71 | 1.57x | 1.59x |
+| Max RSS (KiB) | 9820 | 9816 | 9732 | 9756 | — | — |
+
+The ANQ-1..4 feature additions did not regress the existing eight workloads:
+six of eight remain ≥2.2× wall (`pkt_parse_1rtt`, `pkt_build_1rtt`,
+`frame_parse_stream`, `hkdf_expand_label`, `stream_reassembly`, `ack_process`)
+and `initial_handshake`/`session_throughput` stay at the OpenSSL 128-bit VAES
+GCM core floor (1.56x/1.57x); RSS remains below ngtcp2.
+
 Representative 3×15 run after the fifth-round optimizations
 (2026-12-21T11:06:34Z–11:06:53Z UTC; host load average 6.70/6.11/5.76 at
 start and 6.83/6.17/5.79 at end, shared host):
@@ -105,22 +128,28 @@ activity on core 0), so absolute latencies and the MB/s minimums move with
 host load; the alternating protocol measures both tools in the same window,
 and the ratio is computed from the same run's medians.
 
-### Before / after (first round → second round → third round → fourth round → fifth round)
+### Before / after (first round → second round → third → fourth → fifth → sixth)
 
 Ratios are anquic-native / ngtcp2-native from the corresponding benchmark
 table; RSS is anquic-native vs ngtcp2-native.
 
-| Workload | First round | Second round | Third round | Fourth round | Fifth round |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `pkt_parse_1rtt` | 0.79x | 1.48x | 2.07x | 1.96x | 2.88x |
-| `pkt_build_1rtt` | 0.62x | 1.49x | 1.78x | 2.27x | 3.15x |
-| `frame_parse_stream` | 0.85x | 2.63x | 2.78x | 2.79x | 2.64x |
-| `initial_handshake` | 0.86x | 1.24x | 1.37x | 1.59x | 1.52x |
-| `hkdf_expand_label` | 1.07x | 8.03x | 7.98x | 8.02x | 8.15x |
-| `stream_reassembly` | 3.31x | 1.78x | 1.72x | 1.74x | 2.61x |
-| `ack_process` | 2.24x | 2.76x | 2.75x | 2.69x | 3.72x |
-| `session_throughput` | 0.79x | 1.22x | 1.38x | 1.59x | 1.54x |
-| Max RSS (KiB) | 10628 vs 9916 | 9612 vs 9952 | 9684 vs 9916 | 9688 vs 9904 | 9736 vs 9960 |
+| Workload | First | Second | Third | Fourth | Fifth | Sixth |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pkt_parse_1rtt` | 0.79x | 1.48x | 2.07x | 1.96x | 2.88x | 2.94x |
+| `pkt_build_1rtt` | 0.62x | 1.49x | 1.78x | 2.27x | 3.15x | 3.27x |
+| `frame_parse_stream` | 0.85x | 2.63x | 2.78x | 2.79x | 2.64x | 2.41x |
+| `initial_handshake` | 0.86x | 1.24x | 1.37x | 1.59x | 1.52x | 1.56x |
+| `hkdf_expand_label` | 1.07x | 8.03x | 7.98x | 8.02x | 8.15x | 8.16x |
+| `stream_reassembly` | 3.31x | 1.78x | 1.72x | 1.74x | 2.61x | 2.61x |
+| `ack_process` | 2.24x | 2.76x | 2.75x | 2.69x | 3.72x | 3.72x |
+| `session_throughput` | 0.79x | 1.22x | 1.38x | 1.59x | 1.54x | 1.57x |
+| Max RSS (KiB) | 10628 vs 9916 | 9612 vs 9952 | 9684 vs 9916 | 9688 vs 9904 | 9736 vs 9960 | 9732 vs 9816 |
+
+Sixth-round note: the feature work added the ANQ-1..4 connection state
+machines, C ABI exports, UDP harness and feature benchmarks but did not change
+the eight existing benchmark workloads or measurement protocol; their results
+stay within host-load noise of the fifth round and all six ≥2.0× workloads
+remain above target.
 
 Fifth-round changes: the offset-0 open fast path now handles 1-4 byte PNs
 (removing the wasted HP probe and generic fallback on the 2-byte-PN
@@ -135,6 +164,57 @@ their ratios move with host load and the OpenSSL core floor (the
 `initial_handshake`/`session_throughput` wall ratios remain ~1.5x).  RSS stays
 below the ngtcp2 harness because the anquic binaries link only the OpenSSL
 objects they use from the static archives.
+
+### Full-feature benchmarks (ANQ-1..5)
+
+`tests/bench/bench_features.anl` (`make bench-features`, driver
+`tests/bench/run_feature_bench.py`) measures the added protocol features on
+the same host with the same protocol: `taskset -c 0`, internal warm-up per
+workload, 3 passes × 15 alternating rounds (45 samples), median / min and max
+RSS via `/usr/bin/time`.  Every workload validates its result (handshake,
+stream data, DATAGRAM count, path validation, congestion event, early-data
+status) and prints an `ERROR` line if a verification fails.
+
+Sixth-round full-feature 3×15 run (same window, shared host load average
+7.70/7.40/7.42 → 7.54/7.38/7.41; RSS 23920 KiB for the combined binary):
+
+| Workload | Unit | Median / min | What is timed |
+| --- | --- | ---: | --- |
+| `handshake_1rtt` | ns/op | 2786480.70 / 2446540.45 | New client/server pair: OpenSSL QUIC TLS 1.3 handshake, one STREAM write/FIN, pump and read. |
+| `zero_rtt_resume` | ns/op | 1406272.80 / 1183548.40 | Resumption with a pre-captured ticket: apply ticket, send early stream data in 0-RTT, complete handshake and verify early data accepted (status 2) and delivered before handshake completion. |
+| `pkt_protect_large` | ns/op | 1904.30 / 1543.94 | 4096-byte STREAM payload `seal_short` + `pkt_open_basic` with AES-128-GCM and HP (small-packet protection is the existing `pkt_*_1rtt` rows). |
+| `multistream_burst` | MB/s | 59.77 / 40.40 | After handshake setup outside the timer: write 8 concurrent streams × 256 KiB, pump both ways and drain all 2 MiB. |
+| `loss_recovery_round` | ns/op | 2864447.60 / 2293558.20 | Handshake, write 4 KiB, drop the 2nd datagram, advance virtual time 50 ms and pump a full loss-recovery round; verify data, FIN and a congestion event. |
+| `migration_cid_round` | ns/op | 2874123.00 / 2316929.30 | Handshake with addresses, receive extra CIDs, `conn_migrate` to a new address, pump PATH_CHALLENGE/RESPONSE until validated on both sides, verify data on the new path. |
+| `datagram_roundtrip` | ns/op | 14337.51 / 12457.75 | One DATAGRAM send + pump roundtrip with `max_datagram_frame_size=1200` (handshake setup outside the timer; 3000 timed iterations). |
+| `retry_handshake` | ns/op | 2914105.80 / 2531106.00 | Server Retry enabled: client Initial → Retry token → client resends Initial → handshake + stream data verified. |
+| `key_update_round` | ns/op | 2802594.80 / 2403604.20 | Handshake, `conn_tx_key_update` in both directions, stream data under the new key phase, verify receive phase/update count. |
+
+Callgrind retired instructions per unit (whole single-workload run minus a
+no-op setup run `bench_features __none__`, divided by the executed iterations
+including warm-up; RSS and instruction counts include one-time workload setup):
+
+| Workload | Ir/unit | Unit |
+| --- | ---: | --- |
+| `handshake_1rtt` | 22,177,736 | per handshake+stream op |
+| `zero_rtt_resume` | 13,360,759 | per 0-RTT resumption op |
+| `pkt_protect_large` | 20,426 | per 4096-byte seal+open op |
+| `multistream_burst` | 74.8 | per payload byte (includes one handshake setup per process) |
+| `loss_recovery_round` | 24,348,075 | per recv+loss round |
+| `migration_cid_round` | 23,877,367 | per CID+migration round |
+| `datagram_roundtrip` | 66,194 | per DATAGRAM roundtrip |
+| `retry_handshake` | 23,564,818 | per Retry+handshake round |
+| `key_update_round` | 22,938,289 | per key-update round |
+
+Limitations: these feature workloads have no ngtcp2 counterpart in this
+repository (the ngtcp2 build is library-only and has no example transport for
+0-RTT/Retry/DATAGRAM/migration/key-update network comparison), so they are
+anquic absolute measurements rather than speedup ratios.  `multistream_burst`
+excludes the connection handshake from its timed region; `loss_recovery_round`,
+`migration_cid_round`, `retry_handshake` and `key_update_round` include the
+required handshake in the timed round; `datagram_roundtrip` keeps the handshake
+outside the timer.  Reassembly is covered by the existing
+`stream_reassembly` workload above.
 
 ### Callgrind instruction evidence
 
@@ -176,26 +256,26 @@ instruction-count ratios are reported rather than extrapolated.
 ### Target status
 
 Step 1 (≥1.2× on every workload) and Step 2 (≥1.3× on every workload) are met
-in the representative fifth-round run.  Against ngtcp2 `-O3 -march=native`
-(median ratios; same run):
+in the sixth-round run.  Against ngtcp2 `-O3 -march=native` (median ratios;
+same run):
 
 | Workload | Wall ratio | Wall ≥2.0× | Wall ≥2.2× | Ir ratio | Ir ≥2.0× |
 | --- | ---: | --- | --- | ---: | --- |
-| `pkt_parse_1rtt` | 2.88x | yes | yes | 3.52x | yes |
-| `pkt_build_1rtt` | 3.15x | yes | yes | 3.88x | yes |
-| `frame_parse_stream` | 2.64x | yes | yes | 2.53x | yes |
-| `initial_handshake` | 1.52x | no | no | 1.56x | no |
-| `hkdf_expand_label` | 8.15x | yes | yes | 3.90x | yes |
+| `pkt_parse_1rtt` | 2.94x | yes | yes | 3.52x | yes |
+| `pkt_build_1rtt` | 3.27x | yes | yes | 3.88x | yes |
+| `frame_parse_stream` | 2.41x | yes | yes | 2.53x | yes |
+| `initial_handshake` | 1.56x | no | no | 1.56x | no |
+| `hkdf_expand_label` | 8.16x | yes | yes | 3.90x | yes |
 | `stream_reassembly` | 2.61x | yes | yes | 1.06x | no |
 | `ack_process` | 3.72x | yes | yes | 2.64x | yes |
-| `session_throughput` | 1.54x | no | no | 1.56x | no |
+| `session_throughput` | 1.57x | no | no | 1.56x | no |
 
 - Wall ≥2.2× is met on six of eight workloads (`pkt_parse_1rtt`,
   `pkt_build_1rtt`, `frame_parse_stream`, `hkdf_expand_label`,
   `stream_reassembly`, `ack_process`); wall ≥2.0× is also met on those six.
-- Against ngtcp2 `-O3`, the ratios are 2.93x, 3.18x, 2.93x, 1.52x, 8.18x,
-  2.60x, 3.68x and 1.56x respectively.
-- Max RSS is 9736 KiB vs 9960 KiB for ngtcp2-native (anquic baseline 9688
+- Against ngtcp2 `-O3`, the ratios are 2.85x, 3.30x, 2.65x, 1.55x, 8.09x,
+  2.64x, 3.67x and 1.59x respectively.
+- Max RSS is 9732 KiB vs 9816 KiB for ngtcp2-native (anquic baseline 9756
   KiB).
 - Instruction ratios ≥2.0× are met on five of eight workloads; `initial_handshake`
   and `session_throughput` are 1.56x and `stream_reassembly` is 1.06x (see the

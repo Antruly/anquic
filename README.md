@@ -75,6 +75,8 @@ make bench                 # ngtcp2/anquic alternating benchmark
 make lib                   # build/libanquic.so + include/anquic.h (C ABI)
 make capi-test             # C ABI ctypes suite + C11 header smoke
 make capi-bench            # C ABI microbenchmark binary
+make udp-test              # real UDP loopback handshake/streams/close (+loss proxy)
+make bench-features        # full-feature benchmark (ANQ-1..5)
 ```
 
 Toolchain and reference overrides:
@@ -185,12 +187,14 @@ fields; `frame_put_*` serialize frames into a `bytes` buffer.
 
 `make lib` builds `build/libanquic.so` with the public header
 [`include/anquic.h`](include/anquic.h) for C/C++ consumers (for example a
-libuvcpp/HttpArena QUIC/H3 layer). It exports 95 `anq_*` functions covering
+libuvcpp/HttpArena QUIC/H3 layer). It exports 170 `anq_*` functions covering
 varint/header/Version Negotiation/Retry encode-decode, frame parse/build and
 ACK ranges, packet protection/header protection/HKDF (persistent OpenSSL
 cipher contexts), and a sans-IO connection/TLS handle (datagram feed/poll,
-timers, streams, events, CIDs, traffic secrets and server ALPN
-configuration/negotiated-ALPN query):
+timers, streams, events, CIDs, traffic secrets, server ALPN
+configuration/negotiated-ALPN query, 0-RTT/session resumption, Retry,
+stateless reset, key update, migration/path validation, recovery/CC/ECN/PMTU/
+pacing, QUIC v2, DATAGRAM and configurable transport parameters):
 
 ```c
 #include "anquic.h"
@@ -217,7 +221,7 @@ Reference behavior is ngtcp2 1.28.0 (`libngtcp2` + `libngtcp2_crypto_ossl`)
 with OpenSSL 3.5.9.  Every observed difference is classified with RFC
 citations in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).
 
-- `tests/vectors_test.anl` — **51** assertions: RFC 9001 Appendix A.1–A.5
+- `tests/vectors_test.anl` — **64** assertions: RFC 9001 Appendix A.1–A.5
   byte-for-byte vectors, AEAD/HP/key-update round-trips for AES-128-GCM,
   AES-256-GCM, and ChaCha20-Poly1305, tamper rejection.
 - `tests/logic_test.anl` — **103** assertions: RFC 9000 varint/PN examples,
@@ -226,28 +230,47 @@ citations in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).
 - `tests/conn_test.anl` — **30** assertions: in-process OpenSSL TLS handshake,
   bidirectional stream transfer, loss recovery, closing/draining, Version
   Negotiation anti-amplification, stateless reset detection.
+- `tests/feature_test.anl` — **158** assertions: 0-RTT/session resumption
+  (accept and reject), Retry, stateless reset generation/detection, tx/rx key
+  update, CID rotation/migration/path validation/Preferred Address/NAT
+  rebinding, loss recovery/NewReno/CUBIC/PTO, ECN, PMTU, pacing, QUIC v2 and
+  version_information, DATAGRAM, configurable transport parameters, stream
+  control (MAX_STREAMS/STOP_SENDING/RESET_STREAM), closing/draining and PTO
+  drop/retransmission.
+- `tests/udp_harness.c` + `tests/udp_harness.sh` (`make udp-test`) — real UDP
+  loopback transport built on the public C ABI: QUIC v1/TLS 1.3 handshake,
+  five concurrent GET/POST streams with response verification and connection
+  close, run directly and through a proxy dropping every 7th datagram (5/5
+  responses retransmitted).  Observed pass on 20/20 consecutive lossy runs
+  after the duplicate-ACK/discard-accounting fixes.
 - `tests/split_test.anl` — **5** assertions: both-direction handshake and
   stream data under 1/7/13/64/1200-byte datagram framing splits.
 - `tests/fuzz_test.anl` — 2500 adversarial random/mutated datagrams plus an
   80-round adversarial handshake sequence.
-- `tests/capi_smoke.py` + `tests/capi_smoke.c` — **531** C ABI assertions
+- `tests/capi_smoke.py` + `tests/capi_smoke.c` — **594** C ABI assertions
   through `build/libanquic.so` (varint/header/frame/RFC 9001 A.1–A.5 + three
   cipher suites/HP/packets/session, server ALPN match/mismatch/legacy and
-  negotiated-ALPN query, buffer-too-small/size-query and invalid handles), replaying **440** frame, **500** header and **132** session_diff
-  1-RTT frame payload cases against `build/oracle_tool` with matching fields;
-  plus a C11 header smoke.
+  negotiated-ALPN query, ANQ-1..4 exports and event kinds,
+  buffer-too-small/size-query and invalid handles), replaying **440** frame,
+  **500** header and **132** session_diff 1-RTT frame payload cases against
+  `build/oracle_tool` with matching fields; plus a C11 header smoke.
 - `tests/diff_test.py` — **440** frame, **314** transport-parameter, and
-  **500** packet-header cases vs ngtcp2: 0 unexpected mismatches; 13 classified
+  **500** packet-header cases vs ngtcp2: 0 unexpected mismatches; 11 classified
   divergence categories.
 - `tests/session_diff.py` — full ngtcp2 in-memory TLS handshake and
   bidirectional STREAM exchange, plus **132** synthetic 1-RTT frame packets:
-  **122** exact RFC 9000 error-code matches, **10** classified divergences
-  (DATAGRAM extension, non-minimal frame-type error precedence, empty
-  NEW_TOKEN precedence), 0 unexpected.
+  **130** exact RFC 9000 error-code matches, **2** classified divergences
+  (non-minimal frame-type error precedence, empty NEW_TOKEN precedence), 0
+  unexpected.
 
-Known scope limits (0-RTT, server Retry/stateless reset generation,
-receive-side key update, connection migration, DATAGRAM frames, etc.) are
-listed in [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).
+Implemented extension blocks (ANQ-1..4: 0-RTT/resumption, Retry, stateless
+reset generation, rx/tx key update, CID/migration/path validation/Preferred
+Address, recovery/CC/ECN/PMTU/pacing, QUIC v2, DATAGRAM, configurable TPs,
+stream control) and their remaining boundaries are documented in
+[`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).  Independent network interop with
+ngtcp2/curl HTTP/3 was not available in this environment (curl 8.5.0 has no
+HTTP/3; the workspace ngtcp2 build is library-only), so transport evidence is
+the real UDP loopback harness plus the ngtcp2 in-memory session differential.
 
 ## Benchmarks
 
@@ -256,6 +279,8 @@ compile flags, raw medians/minima, target status and bottleneck notes.
 Protocol: `taskset -c 0`, internal warmup, 3 passes × 15 alternating rounds
 (45 samples per configuration), median / min, max RSS via `/usr/bin/time`.
 Host: Intel Core Ultra 5 125H, clang 18.1.3, OpenSSL 3.5.9, ngtcp2 1.28.0-DEV.
+The eight existing workloads are unchanged; `make bench-features` measures
+the ANQ-1..5 full-feature workloads with the same protocol.
 
 <!-- BENCH_TABLE_START -->
 Protocol: `taskset -c 0`, internal warmup, 3 passes × 15 alternating rounds
@@ -263,39 +288,53 @@ Protocol: `taskset -c 0`, internal warmup, 3 passes × 15 alternating rounds
 Intel Core Ultra 5 125H (no AVX-512 flags), clang 18.1.3, OpenSSL 3.5.9,
 ngtcp2 1.28.0-DEV.  Ratios > 1.0 favour anquic (ns workloads: ngtcp2/anquic;
 MB/s workloads: anquic/ngtcp2).  The C ABI shared library (`make lib`),
-`make capi-test` tests and `make capi-bench` microbenchmarks pass as well; see
-[`docs/C_API.md`](docs/C_API.md).  Step 1 target is ≥1.2×; Step 2 is ≥1.3×;
-the new wall target is ≥2.0×/≥2.2×.
+`make capi-test` tests, `make capi-bench` microbenchmarks and `make udp-test`
+pass as well; see [`docs/C_API.md`](docs/C_API.md).  Step 1 target is ≥1.2×;
+Step 2 is ≥1.3×; the new wall target is ≥2.0×/≥2.2×.
 
-Fifth-round 3×15 run (UTC 2026-12-21T11:06:34Z–11:06:53Z, shared host load
-average 6.70/6.11/5.76 → 6.83/6.17/5.79):
+Sixth-round 3×15 run on the feature-complete tree (UTC 2026-12-21, shared host
+load average 7.34/7.41/7.43 → 7.10/7.35/7.41; workloads/protocol unchanged):
 
 | Workload | Unit | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | Step 1 | Step 2 | wall ≥2× |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| pkt_parse_1rtt | ns/pkt | 223.68 / 202.32 | 77.79 / 71.21 | 228.21 / 198.92 | 79.86 / 72.01 | 2.88x | pass | pass | yes |
-| pkt_build_1rtt | ns/pkt | 176.86 / 160.02 | 56.07 / 49.51 | 178.40 / 159.82 | 54.73 / 48.65 | 3.15x | pass | pass | yes |
-| frame_parse_stream | ns/frame | 20.80 / 17.58 | 7.88 / 6.81 | 23.07 / 20.20 | 7.98 / 6.52 | 2.64x | pass | pass | yes |
-| initial_handshake | ns/op | 964.36 / 868.44 | 634.02 / 560.59 | 965.91 / 872.17 | 634.93 / 560.39 | 1.52x | pass | pass | no |
-| hkdf_expand_label | ns/op | 1649.17 / 1482.74 | 202.25 / 183.57 | 1655.20 / 1492.12 | 203.47 / 184.25 | 8.15x | pass | pass | yes |
-| stream_reassembly | MB/s | 8159.16 / 5384.83 | 21305.23 / 14237.66 | 8201.87 / 5709.07 | 21750.89 / 15137.16 | 2.61x | pass | pass | yes |
-| ack_process | ns/op | 2171.27 / 1943.40 | 584.22 / 524.78 | 2150.81 / 1926.36 | 580.67 / 522.59 | 3.72x | pass | pass | yes |
-| session_throughput | MB/s | 1201.43 / 729.12 | 1854.81 / 1009.33 | 1188.92 / 643.28 | 1897.45 / 955.40 | 1.54x | pass | pass | no |
-| Max RSS | KiB | 9960 | 9736 | 9960 | 9688 | — | — | — | — |
+| pkt_parse_1rtt | ns/pkt | 215.62 / 181.18 | 73.42 / 62.21 | 209.53 / 175.86 | 75.27 / 62.45 | 2.94x | pass | pass | yes |
+| pkt_build_1rtt | ns/pkt | 170.88 / 139.40 | 52.21 / 43.53 | 172.20 / 140.86 | 51.31 / 42.88 | 3.27x | pass | pass | yes |
+| frame_parse_stream | ns/frame | 19.89 / 15.03 | 8.25 / 7.20 | 21.86 / 17.81 | 8.47 / 6.94 | 2.41x | pass | pass | yes |
+| initial_handshake | ns/op | 912.74 / 756.58 | 584.21 / 488.95 | 906.70 / 773.45 | 592.62 / 489.82 | 1.56x | pass | pass | no |
+| hkdf_expand_label | ns/op | 1568.54 / 1302.71 | 192.19 / 158.98 | 1554.55 / 1301.96 | 192.67 / 160.56 | 8.16x | pass | pass | yes |
+| stream_reassembly | MB/s | 8792.41 / 5722.17 | 22984.65 / 15490.23 | 8700.33 / 6061.99 | 23705.38 / 19933.77 | 2.61x | pass | pass | yes |
+| ack_process | ns/op | 2041.73 / 1713.44 | 548.97 / 457.69 | 2017.27 / 1726.41 | 555.11 / 456.66 | 3.72x | pass | pass | yes |
+| session_throughput | MB/s | 1277.33 / 735.59 | 2002.62 / 1203.14 | 1259.57 / 682.19 | 2012.04 / 1229.71 | 1.57x | pass | pass | no |
+| Max RSS | KiB | 9816 | 9732 | 9820 | 9756 | — | — | — | — |
 
 All eight workloads meet Step 1 (≥1.2×) and Step 2 (≥1.3×); max RSS is below
 ngtcp2.  Six of eight workloads reach ≥2.2× wall (`pkt_parse_1rtt`,
 `pkt_build_1rtt`, `frame_parse_stream`, `hkdf_expand_label`,
-`stream_reassembly`, `ack_process`).  `initial_handshake` (1.52×) and
-`session_throughput` (1.54×) remain below 2×: both execute the same OpenSSL
-128-bit VAES `aesni_gcm_encrypt/decrypt` core as ngtcp2 (5230/4807 Ir/op of
-6260/6006 Ir/op anquic vs 9743/9352 Ir/op ngtcp2), and this host has no
-AVX-512VL so OpenSSL 3.5's 256-bit VAES/VPCLMUL GCM path is unavailable.
-The fifth-round optimizations fast-path 2-byte PN/64-byte GCM payloads,
-stop zero-filling stream reassembly buffers, and replace per-interval/stream
-FFI reads with inline `bytes` u64 builtins; see
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full table, callgrind
-evidence (including the stream Ir caveat), core-floor diagnostic and unmet
-target analysis.
+`stream_reassembly`, `ack_process`).  `initial_handshake` (1.56×) and
+`session_throughput` (1.57×) remain below 2×: both execute the same OpenSSL
+128-bit VAES `aesni_gcm_encrypt/decrypt` core as ngtcp2, and this host has no
+AVX-512VL so OpenSSL 3.5's 256-bit VAES/VPCLMUL GCM path is unavailable; see
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for callgrind evidence, core-floor
+diagnostic and unmet-target analysis.
+
+Full-feature 3×15 run (`make bench-features`, host load 7.70/7.40/7.42 →
+7.54/7.38/7.41, RSS 23920 KiB; no ngtcp2 counterpart):
+
+| Workload | Unit | Median / min |
+| --- | --- | ---: |
+| handshake_1rtt | ns/op | 2786480.70 / 2446540.45 |
+| zero_rtt_resume | ns/op | 1406272.80 / 1183548.40 |
+| pkt_protect_large (4096 B) | ns/op | 1904.30 / 1543.94 |
+| multistream_burst (8×256 KiB) | MB/s | 59.77 / 40.40 |
+| loss_recovery_round | ns/op | 2864447.60 / 2293558.20 |
+| migration_cid_round | ns/op | 2874123.00 / 2316929.30 |
+| datagram_roundtrip | ns/op | 14337.51 / 12457.75 |
+| retry_handshake | ns/op | 2914105.80 / 2531106.00 |
+| key_update_round | ns/op | 2802594.80 / 2403604.20 |
+
+Workload definitions, callgrind Ir/unit and caveats are in
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) (reassembly is covered by
+`stream_reassembly`; small packet protection by `pkt_*_1rtt`).
 <!-- BENCH_TABLE_END -->
 
 `valk` could not be built from the provided reference tree (it contains only
@@ -324,13 +363,17 @@ control, packet/frame layers, OpenSSL FFI bridge, RFC 9001 vectors and ngtcp2
 differential suites pass on Linux x86_64 with the pinned AnLang toolchain
 snapshot.  Step 1 performance targets (≥1.2× over ngtcp2 on every workload,
 see `docs/BENCHMARKS.md`) and Step 2 (≥1.3×) are met on all eight workloads.
-In the fifth-round 3×15 run six of eight workloads reach ≥2.2× wall and RSS is
-below ngtcp2 (9736 vs 9960 KiB); `initial_handshake`/`session_throughput`
-remain 1.52×/1.54× because both tools share the same OpenSSL 128-bit VAES
+In the sixth-round 3×15 run six of eight workloads reach ≥2.2× wall and RSS is
+below ngtcp2 (9732 vs 9816 KiB); `initial_handshake`/`session_throughput`
+remain 1.56×/1.57× because both tools share the same OpenSSL 128-bit VAES
 AES-GCM core and this host has no AVX-512VL for OpenSSL's 256-bit VAES path
-(hard evidence in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).  The C ABI
-shared library (`make lib`), `make capi-test` tests and `make capi-bench`
-microbenchmarks pass as well; see [`docs/C_API.md`](docs/C_API.md).
+(hard evidence in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).  The full
+feature set (0-RTT/resumption, Retry, stateless reset, key update,
+CID/migration/path validation, recovery/CC/ECN/PMTU/pacing, QUIC v2, DATAGRAM,
+TP configuration, stream control) is covered by `tests/feature_test.anl`, the
+C ABI (`make lib`, `make capi-test`) and the real UDP loopback harness
+(`make udp-test`), and benchmarked by `make bench-features`; see
+[`docs/C_API.md`](docs/C_API.md) and [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md).
 
 ## License
 

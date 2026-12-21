@@ -67,6 +67,8 @@ make bench                 # ngtcp2/anquic 交替基准
 make lib                   # 生成 build/libanquic.so 与 include/anquic.h（C ABI）
 make capi-test             # C ABI ctypes 测试 + C11 头文件 smoke
 make capi-bench            # C ABI 微基准二进制
+make udp-test              # 真实 UDP 回环握手/多流/关闭（含丢包代理）
+make bench-features        # 全功能基准（ANQ-1..5）
 ```
 
 工具链与参考路径覆盖：
@@ -174,11 +176,12 @@ Version Negotiation、Retry、Reset、传输参数）、`frame.anl`（全部帧�
 
 `make lib` 生成 `build/libanquic.so` 与公开头文件
 [`include/anquic.h`](include/anquic.h)，供 C/C++ 消费者（例如 libuvcpp /
-HttpArena 的 QUIC/H3 层）使用。导出 95 个 `anq_*` 函数，覆盖变长整数/包头/
+HttpArena 的 QUIC/H3 层）使用。导出 170 个 `anq_*` 函数，覆盖变长整数/包头/
 Version Negotiation/Retry 编解码、帧解析/构建与 ACK range、包保护/包头保护/
 HKDF（复用持久化 OpenSSL cipher 上下文），以及 sans-IO 连接/TLS 句柄
-（datagram 喂入/轮询、定时器、流、事件、CID、traffic secret 与服务端 ALPN
-配置/协商结果查询）：
+（datagram 喂入/轮询、定时器、流、事件、CID、traffic secret、服务端 ALPN
+配置/协商结果查询、0-RTT/会话恢复、Retry、Stateless Reset、Key Update、
+迁移/路径验证、恢复/CC/ECN/PMTU/pacing、QUIC v2、DATAGRAM 与可配置传输参数）：
 
 ```c
 #include "anquic.h"
@@ -203,7 +206,7 @@ anq_conn_free(c);
 OpenSSL 3.5.9。所有差异均在 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) 中
 分类并附 RFC 引用。
 
-- `tests/vectors_test.anl` — **51** 条断言：RFC 9001 Appendix A.1–A.5 逐字节
+- `tests/vectors_test.anl` — **64** 条断言：RFC 9001 Appendix A.1–A.5 逐字节
   向量；AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305 的 AEAD/HP/Key Update
   往返与篡改拒绝。
 - `tests/logic_test.anl` — **103** 条断言：RFC 9000 varint/PN 示例、ngtcp2
@@ -211,23 +214,37 @@ OpenSSL 3.5.9。所有差异均在 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) �
 - `tests/conn_test.anl` — **30** 条断言：进程内 OpenSSL TLS 握手、双向流
   传输、丢包恢复、closing/draining、Version Negotiation 抗放大、Stateless
   Reset 检测。
+- `tests/feature_test.anl` — **158** 条断言：0-RTT/会话恢复（接受与拒绝）、
+  Retry、Stateless Reset 生成/检测、收发 Key Update、CID 轮换/迁移/路径验证/
+  Preferred Address/NAT rebinding、丢包恢复/NewReno/CUBIC/PTO、ECN、PMTU、
+  pacing、QUIC v2 与 version_information、DATAGRAM、可配置传输参数、流控
+  （MAX_STREAMS/STOP_SENDING/RESET_STREAM）、closing/draining 与 PTO 丢包重传。
+- `tests/udp_harness.c` + `tests/udp_harness.sh`（`make udp-test`）— 基于公开
+  C ABI 的真实 UDP 回环传输：QUIC v1/TLS 1.3 握手、5 条并发 GET/POST 流及
+  响应校验、连接关闭；直连与每第 7 个 datagram 丢弃的代理各跑一遍（丢包下
+  5/5 响应经重传交付）。在修复重复包 ACK 与丢弃层 in-flight 记账后连续
+  20/20 次丢包运行通过。
 - `tests/split_test.anl` — **5** 条断言：1/7/13/64/1200 字节切分下的双向握手
   与流数据一致性。
 - `tests/fuzz_test.anl` — 2500 个随机/变异对抗 datagram + 80 轮对抗握手序列。
 - `tests/capi_smoke.py` + `tests/capi_smoke.c` — 通过
-  `build/libanquic.so` 的 **531** 条 C ABI 断言（varint/包头/帧/RFC 9001
+  `build/libanquic.so` 的 **594** 条 C ABI 断言（varint/包头/帧/RFC 9001
   A.1–A.5 与三种密码套件/HP/包/session、服务端 ALPN 匹配/不匹配/旧行为及协商
-  结果查询、buffer-too-small/size-query 与无效句柄），并复跑 **440** 帧、**500** 包头及 **132** 个 session_diff 1-RTT
-  帧 payload 用例与 `build/oracle_tool` 字段一致；另含 C11 头文件 smoke。
+  结果查询、ANQ-1..4 导出与事件类型、buffer-too-small/size-query 与无效句柄），
+  并复跑 **440** 帧、**500** 包头及 **132** 个 session_diff 1-RTT 帧 payload
+  用例与 `build/oracle_tool` 字段一致；另含 C11 头文件 smoke。
 - `tests/diff_test.py` — 对 ngtcp2：440 帧、314 传输参数、500 包头用例，
-  0 个未归类差异；13 类已分类差异。
+  0 个未归类差异；11 类已分类差异。
 - `tests/session_diff.py` — ngtcp2 进程内完整 TLS 握手与双向 STREAM 交换，
-  加 132 个合成的 1-RTT 帧包：122 个 RFC 9000 错误码完全一致，10 个已分类
-  差异（DATAGRAM 扩展、非最短帧类型错误码优先级、空 NEW_TOKEN 优先级），
-  0 个未归类差异。
+  加 132 个合成的 1-RTT 帧包：130 个 RFC 9000 错误码完全一致，2 个已分类
+  差异（非最短帧类型错误码优先级、空 NEW_TOKEN 优先级），0 个未归类差异。
 
-已知范围限制（0-RTT、服务端 Retry/Stateless Reset 生成、接收侧 Key Update、
-连接迁移、DATAGRAM 帧等）见 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md)。
+已实现扩展块（ANQ-1..4：0-RTT/会话恢复、Retry、Stateless Reset 生成、收发
+Key Update、CID/迁移/路径验证/Preferred Address、恢复/CC/ECN/PMTU/pacing、
+QUIC v2、DATAGRAM、可配置 TP、流控）及其剩余边界见
+[`docs/COMPLIANCE.md`](docs/COMPLIANCE.md)。本环境没有独立的 ngtcp2/curl
+HTTP/3 网络互操作端点（curl 8.5.0 未启用 HTTP/3；工作区 ngtcp2 仅构建库），
+因此传输层证据为真实 UDP 回环 harness 加 ngtcp2 进程内 session 差分。
 
 ## 基准
 
@@ -235,41 +252,60 @@ OpenSSL 3.5.9。所有差异均在 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) �
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。口径：`taskset -c 0`、内部
 warmup、3 遍 × 15 轮交替（每配置 45 个样本）、中位/min、`/usr/bin/time`
 记录最大 RSS。主机：Intel Core Ultra 5 125H，clang 18.1.3，OpenSSL 3.5.9，
-ngtcp2 1.28.0-DEV。
+ngtcp2 1.28.0-DEV。既有八项负载与口径未改动；`make bench-features` 用相同
+口径测量 ANQ-1..5 全功能负载。
 
 <!-- BENCH_TABLE_START -->
 口径：`taskset -c 0`、内部 warmup、3 遍 × 15 轮交替（45 样本），中位 / 最小
 值，`/usr/bin/time` 记录最大 RSS。主机 Intel Core Ultra 5 125H（无 AVX-512
 标志），clang 18.1.3，OpenSSL 3.5.9，ngtcp2 1.28.0-DEV。比值 > 1.0 表示
 anquic 更快（ns 负载为 ngtcp2/anquic，MB/s 负载为 anquic/ngtcp2）。第一阶段
-目标 ≥1.2×，第二阶段 ≥1.3×；新增 wall 目标 ≥2.0×/≥2.2×。
+目标 ≥1.2×，第二阶段 ≥1.3×；新增 wall 目标 ≥2.0×/≥2.2×。C ABI 共享库
+（`make lib`）、`make capi-test`、`make capi-bench` 微基准与 `make udp-test`
+均通过，见 [`docs/C_API.md`](docs/C_API.md)。
 
-第五轮 3×15 结果（UTC 2026-12-21T11:06:34Z–11:06:53Z，共享主机 load average
-6.70/6.11/5.76 → 6.83/6.17/5.79）：
+第六轮 3×15 结果（功能完整树，UTC 2026-12-21，共享主机 load average
+7.34/7.41/7.43 → 7.10/7.35/7.41；负载与口径未改动）：
 
 | 负载 | 单位 | ngtcp2 native | anquic native | ngtcp2 O3 | anquic baseline | anquic/native-ngtcp2 | 第一阶段 | 第二阶段 | wall ≥2× |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| pkt_parse_1rtt | ns/pkt | 223.68 / 202.32 | 77.79 / 71.21 | 228.21 / 198.92 | 79.86 / 72.01 | 2.88x | 通过 | 通过 | 是 |
-| pkt_build_1rtt | ns/pkt | 176.86 / 160.02 | 56.07 / 49.51 | 178.40 / 159.82 | 54.73 / 48.65 | 3.15x | 通过 | 通过 | 是 |
-| frame_parse_stream | ns/frame | 20.80 / 17.58 | 7.88 / 6.81 | 23.07 / 20.20 | 7.98 / 6.52 | 2.64x | 通过 | 通过 | 是 |
-| initial_handshake | ns/op | 964.36 / 868.44 | 634.02 / 560.59 | 965.91 / 872.17 | 634.93 / 560.39 | 1.52x | 通过 | 通过 | 否 |
-| hkdf_expand_label | ns/op | 1649.17 / 1482.74 | 202.25 / 183.57 | 1655.20 / 1492.12 | 203.47 / 184.25 | 8.15x | 通过 | 通过 | 是 |
-| stream_reassembly | MB/s | 8159.16 / 5384.83 | 21305.23 / 14237.66 | 8201.87 / 5709.07 | 21750.89 / 15137.16 | 2.61x | 通过 | 通过 | 是 |
-| ack_process | ns/op | 2171.27 / 1943.40 | 584.22 / 524.78 | 2150.81 / 1926.36 | 580.67 / 522.59 | 3.72x | 通过 | 通过 | 是 |
-| session_throughput | MB/s | 1201.43 / 729.12 | 1854.81 / 1009.33 | 1188.92 / 643.28 | 1897.45 / 955.40 | 1.54x | 通过 | 通过 | 否 |
-| 最大 RSS | KiB | 9960 | 9736 | 9960 | 9688 | — | — | — | — |
+| pkt_parse_1rtt | ns/pkt | 215.62 / 181.18 | 73.42 / 62.21 | 209.53 / 175.86 | 75.27 / 62.45 | 2.94x | 通过 | 通过 | 是 |
+| pkt_build_1rtt | ns/pkt | 170.88 / 139.40 | 52.21 / 43.53 | 172.20 / 140.86 | 51.31 / 42.88 | 3.27x | 通过 | 通过 | 是 |
+| frame_parse_stream | ns/frame | 19.89 / 15.03 | 8.25 / 7.20 | 21.86 / 17.81 | 8.47 / 6.94 | 2.41x | 通过 | 通过 | 是 |
+| initial_handshake | ns/op | 912.74 / 756.58 | 584.21 / 488.95 | 906.70 / 773.45 | 592.62 / 489.82 | 1.56x | 通过 | 通过 | 否 |
+| hkdf_expand_label | ns/op | 1568.54 / 1302.71 | 192.19 / 158.98 | 1554.55 / 1301.96 | 192.67 / 160.56 | 8.16x | 通过 | 通过 | 是 |
+| stream_reassembly | MB/s | 8792.41 / 5722.17 | 22984.65 / 15490.23 | 8700.33 / 6061.99 | 23705.38 / 19933.77 | 2.61x | 通过 | 通过 | 是 |
+| ack_process | ns/op | 2041.73 / 1713.44 | 548.97 / 457.69 | 2017.27 / 1726.41 | 555.11 / 456.66 | 3.72x | 通过 | 通过 | 是 |
+| session_throughput | MB/s | 1277.33 / 735.59 | 2002.62 / 1203.14 | 1259.57 / 682.19 | 2012.04 / 1229.71 | 1.57x | 通过 | 通过 | 否 |
+| 最大 RSS | KiB | 9816 | 9732 | 9820 | 9756 | — | — | — | — |
 
 全部八项均达第一阶段（≥1.2×）与第二阶段（≥1.3×），最大 RSS 低于 ngtcp2。
 六项达到 wall ≥2.2×（`pkt_parse_1rtt`、`pkt_build_1rtt`、
 `frame_parse_stream`、`hkdf_expand_label`、`stream_reassembly`、
-`ack_process`）。`initial_handshake`（1.52×）与 `session_throughput`
-（1.54×）仍低于 2×：两者与 ngtcp2 共用同一 OpenSSL 128-bit VAES
-`aesni_gcm_encrypt/decrypt` 核心（anquic 6260/6006 Ir/op 中 5230/4807
-Ir/op，ngtcp2 9742.7/9352.1 Ir/op），且本机无 AVX-512VL，OpenSSL 3.5 的
-256-bit VAES/VPCLMUL GCM 路径不可用。第五轮优化覆盖 2 字节 PN/64 字节 GCM
-负载快路径、流重组 buffer 免清零、区间/流槽位改用内联 `bytes` u64 原语；
-完整表、callgrind 证据（含 stream Ir 说明）、核心开销下限诊断与未达目标分析
-见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+`ack_process`）。`initial_handshake`（1.56×）与 `session_throughput`
+（1.57×）仍低于 2×：两者与 ngtcp2 共用同一 OpenSSL 128-bit VAES
+`aesni_gcm_encrypt/decrypt` 核心，且本机无 AVX-512VL，OpenSSL 3.5 的
+256-bit VAES/VPCLMUL GCM 路径不可用；完整表、callgrind 证据、核心开销下限
+诊断与未达目标分析见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+
+全功能 3×15 结果（`make bench-features`，主机 load 7.70/7.40/7.42 →
+7.54/7.38/7.41，RSS 23920 KiB；无 ngtcp2 对照）：
+
+| 负载 | 单位 | 中位 / 最小 |
+| --- | --- | ---: |
+| handshake_1rtt | ns/op | 2786480.70 / 2446540.45 |
+| zero_rtt_resume | ns/op | 1406272.80 / 1183548.40 |
+| pkt_protect_large (4096 B) | ns/op | 1904.30 / 1543.94 |
+| multistream_burst (8×256 KiB) | MB/s | 59.77 / 40.40 |
+| loss_recovery_round | ns/op | 2864447.60 / 2293558.20 |
+| migration_cid_round | ns/op | 2874123.00 / 2316929.30 |
+| datagram_roundtrip | ns/op | 14337.51 / 12457.75 |
+| retry_handshake | ns/op | 2914105.80 / 2531106.00 |
+| key_update_round | ns/op | 2802594.80 / 2403604.20 |
+
+负载定义、callgrind Ir/unit 与口径说明见
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（流重组由 `stream_reassembly`
+覆盖，小包保护由 `pkt_*_1rtt` 覆盖）。
 <!-- BENCH_TABLE_END -->
 
 valk 参考物（`/home/zwy/projects/http3-refs/valk`）仅包含 `lib/src` 与
@@ -296,13 +332,16 @@ valk 参考物（`/home/zwy/projects/http3-refs/valk`）仅包含 `lib/src` 与
 Pre-1.0，持续开发中。在当前 AnLang 工具链快照与 Linux x86_64 上，sans-IO
 握手、流/流控、包/帧层、OpenSSL FFI 桥、RFC 9001 向量与 ngtcp2 差分套件均
 通过；第一阶段性能目标（全部负载 ≥1.2× ngtcp2，见 `docs/BENCHMARKS.md`）与
-第二阶段（≥1.3×）均已在全部八项负载上达成。第五轮 3×15 结果中八项有六项
-达到 wall ≥2.2×，RSS 低于 ngtcp2（9736 vs 9960 KiB）；`initial_handshake`/
-`session_throughput` 仍为 1.52×/1.54×，原因是两者与 ngtcp2 共用同一
+第二阶段（≥1.3×）均已在全部八项负载上达成。第六轮 3×15 结果中八项有六项
+达到 wall ≥2.2×，RSS 低于 ngtcp2（9732 vs 9816 KiB）；`initial_handshake`/
+`session_throughput` 仍为 1.56×/1.57×，原因是两者与 ngtcp2 共用同一
 OpenSSL 128-bit VAES AES-GCM 核心且本机无 AVX-512VL（OpenSSL 256-bit VAES
 路径不可用），详见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) 的硬证据。
-C ABI 共享库（`make lib`）、`make capi-test` 测试与 `make capi-bench` 微基准
-同样通过，详见 [`docs/C_API.md`](docs/C_API.md)。
+全功能（0-RTT/会话恢复、Retry、Stateless Reset、Key Update、CID/迁移/路径
+验证、恢复/CC/ECN/PMTU/pacing、QUIC v2、DATAGRAM、TP 配置、流控）由
+`tests/feature_test.anl`、C ABI（`make lib`、`make capi-test`）与真实 UDP
+回环 harness（`make udp-test`）覆盖，并由 `make bench-features` 基准测试；
+详见 [`docs/C_API.md`](docs/C_API.md) 与 [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md)。
 
 ## 许可证
 

@@ -40,7 +40,7 @@ Entries are generated from conventional commit subjects.
   SECURITY, GOVERNANCE, CODE_OF_CONDUCT, DISCLAIMER, AGENTS,
   THIRD_PARTY_NOTICES, CI/PR-title workflows and Makefile targets.
 - C ABI shared library (`make lib` -> `build/libanquic.so`,
-  `include/anquic.h`, 95 `anq_*` exports) exposing varint/header/VN/Retry,
+  `include/anquic.h`, 170 `anq_*` exports) exposing varint/header/VN/Retry,
   frame parse/build and ACK ranges, packet protection/header protection/HKDF
   with persistent OpenSSL contexts, and a sans-IO connection/TLS handle;
   built with `ffi-emit-llvm` + `clang -fPIC -shared` linking the bridge/shim
@@ -58,6 +58,35 @@ Entries are generated from conventional commit subjects.
   byte-buffer variants (`conn_send_buf`, `conn_*_into`, `retry_tag_into`)
   used by the C ABI to avoid transient AnLang string allocations on
   per-packet paths; existing AnLang APIs and semantics are unchanged.
+- ANQ-1 session/security block: 0-RTT early data with accept/reject handling,
+  session-ticket capture/resumption (ticket bundle with remembered peer
+  transport parameters), server Retry token generation/validation and client
+  Retry resend, stateless reset generation/detection, transmit and receive key
+  update with phase tracking, reordering window, AEAD limits and auto-update
+  threshold; C ABI exports and `tests/feature_test.anl` coverage.
+- ANQ-2 CID/migration block: peer/local CID rotation (`NEW_CONNECTION_ID` /
+  `RETIRE_CONNECTION_ID`), `active_connection_id_limit`, address-change
+  detection and NAT rebinding, `PATH_CHALLENGE`/`PATH_RESPONSE` validation,
+  `Preferred Address` parsing/config and migration APIs plus events.
+- ANQ-3 recovery/CC block: packet- and time-threshold loss detection, PTO with
+  exponential backoff and encrypted probes, retransmission queues, ACK ranges/
+  ACK delay/persistent congestion, NewReno and approximate CUBIC, per-space
+  ECN counters/validation/CE congestion response, DPLPMTUD binary-search PMTU
+  probes with events, and token-bucket pacing.
+- ANQ-4 protocol completeness: QUIC v2 (version/handshake/retry/initial salt
+  and labels, RFC 9369 vectors), `version_information` (RFC 9368), DATAGRAM
+  (RFC 9221) send/receive queues and size checks, configurable local transport
+  parameters, `RESET_STREAM`/`STOP_SENDING`/`MAX_STREAMS`/`DATA_BLOCKED`
+  emission, closing/draining state handling, and C ABI additions (now 170
+  exports).
+- ANQ-5 transport/benchmark harnesses: real UDP loopback harness
+  (`tests/udp_harness.c`, `tests/udp_harness.sh`, `make udp-test`) exercising
+  handshake, five concurrent streams, response validation, connection close
+  and a drop-every-7th-datagram proxy; full-feature benchmark harness
+  (`tests/bench/bench_features.anl`, `tests/bench/run_feature_bench.py`,
+  `make bench-features`) covering handshake, 0-RTT, large-packet protection,
+  multistream burst, loss recovery, migration/CID, DATAGRAM, Retry and key
+  update with 3×15 sampling, median/min, RSS, host load and callgrind Ir.
 
 ### Changed
 
@@ -121,3 +150,30 @@ Entries are generated from conventional commit subjects.
   `session_throughput` (1.54×) remain below 2× and are documented with
   callgrind/core-floor evidence (shared OpenSSL 128-bit VAES GCM core, host
   lacks AVX-512VL so OpenSSL's 256-bit VAES path is unavailable).
+- Sixth-round benchmark on the feature-complete tree leaves the eight
+  existing workloads and measurement protocol unchanged: six reach ≥2.2× wall
+  (`pkt_parse_1rtt` 2.94×, `pkt_build_1rtt` 3.27×, `frame_parse_stream`
+  2.41×, `hkdf_expand_label` 8.16×, `stream_reassembly` 2.61×,
+  `ack_process` 3.72×); `initial_handshake` (1.56×) and
+  `session_throughput` (1.57×) remain at the OpenSSL VAES GCM core floor;
+  RSS 9732 vs 9816 KiB.  Documentation synced: 170 C ABI exports, 594 C ABI
+  checks, 158 feature-test assertions, 130/132 session differential exact
+  matches (2 classified), 11 differential divergence categories, and the
+  full-feature benchmark table/callgrind results in `docs/BENCHMARKS.md`.
+- Documented transport/interop evidence honestly: real UDP loopback
+  client/server works under loss injection; independent ngtcp2/curl HTTP/3
+  network interop is unavailable in this environment (curl 8.5.0 without
+  HTTP/3, library-only ngtcp2 build), so the independent-implementation
+  evidence is the in-memory ngtcp2 session differential.
+
+### Fixed
+
+- Connection accounting on discarded encryption levels: in-flight bytes are
+  subtracted before sent-record counts are cleared, the application space
+  discard flag is set for level 2, per-space PTO/loss timers and pending
+  markers are reset, and PTO requeueing only touches unacked in-flight
+  packets; fixes a phantom `bytes_in_flight` that blocked new stream data
+  after handshake discard.
+- Duplicate ack-eliciting packets now schedule an ACK again, so a lost ACK
+  cannot stall retransmission until timeout; verified by repeated lossy UDP
+  loopback runs.

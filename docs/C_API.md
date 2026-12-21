@@ -176,7 +176,7 @@ Ownership rules:
   `anq_conn_free`. `anq_conn_stream_read` consumes at most `cap` bytes and
   returns the number copied.
 
-## Exported surface (95 symbols)
+## Exported surface (170 symbols)
 
 - **Version / varint / header / packet number**: `anq_abi_version`,
   `anq_varint_encode`, `anq_varint_decode`, `anq_header_parse`,
@@ -216,6 +216,19 @@ Ownership rules:
   `anq_conn_event_pop`, `anq_conn_event_data`, `anq_conn_local_cid`,
   `anq_conn_peer_cid`, `anq_conn_tx_traffic_secret`,
   `anq_conn_rx_traffic_secret`.
+- **ANQ-1..4 connection additions**: the session/0-RTT/Retry/stateless-reset/
+  key-update, CID/migration/preferred-address, recovery/CC/ECN/PMTU/pacing
+  and v2/DATAGRAM/TP/stream-control exports listed in the sections above,
+  including the local TP setters and preferred-address accessors
+  `anq_conn_set_max_idle_ms`, `anq_conn_set_max_udp_payload_size`,
+  `anq_conn_set_initial_max_data`, `anq_conn_set_initial_max_stream_data`,
+  `anq_conn_set_initial_max_streams`, `anq_conn_set_ack_delay_exponent`,
+  `anq_conn_set_max_ack_delay`,
+  `anq_conn_set_active_connection_id_limit`,
+  `anq_conn_set_max_datagram_frame_size`,
+  `anq_conn_peer_preferred_ipv4`, `anq_conn_peer_preferred_ipv4_port`,
+  `anq_conn_peer_preferred_ipv6`, `anq_conn_peer_preferred_ipv6_port`,
+  `anq_conn_peer_preferred_cid`, `anq_conn_peer_preferred_reset_token`.
 
 ### Server ALPN configuration and negotiated ALPN query
 
@@ -319,19 +332,20 @@ replacement:
   CA-file verification; `anq_conn_new_server_alpn`/`anq_conn_set_server_alpn`
   configure server ALPN selection (with `anq_conn_new_server` keeping the
   legacy no-server-ALPN behavior) and `anq_conn_alpn` queries the negotiated
-  protocol. Both ALPN arguments are a single protocol name; multiple server
-  ALPN protocols, custom connection IDs/tokens, 0-RTT, certificate callbacks
-  and resumption/tickets are not configurable over the C ABI.
-- **Session state not exported**: peer transport parameters, path challenge
-  initiation (`conn_path_challenge`), application-level stream reset/stop
-  frame enqueueing and some internal diagnostics remain AnLang-only. Frame
-  builders/parsers can still be used to construct/inspect such frames.
-- **Protocol scope**: 0-RTT, server Retry/token validation, stateless reset
-  generation, automatic receive-side key update, connection migration/CID
-  rotation, DATAGRAM frames, ECN, pacing, PMTUD and full NewReno parity are
-  outside the current library scope (see `docs/COMPLIANCE.md`). Local transmit
-  key update (`anq_conn_tx_key_update`) is exported; receive-side automatic
-  rotation is not.
+  protocol. Both ALPN arguments are a single protocol name. Session tickets
+  and 0-RTT (`anq_conn_set_session_ticket`, `anq_conn_session_ticket`,
+  `anq_conn_early_data_*`, `anq_conn_set_server_ticket_key`), server Retry,
+  stateless resets, key-update controls, CID/migration/Preferred Address,
+  recovery/CC/ECN/PMTU/pacing, DATAGRAM and the configurable local transport
+  parameters are exported (see the ANQ-1..4 additions above). Multiple server
+  ALPN protocols, custom initial connection IDs/tokens, certificate callbacks
+  and peer transport-parameter enumeration remain AnLang-only or absent.
+- **Protocol scope**: the ANQ-1..4 extensions are implemented in the shared
+  library (see `docs/COMPLIANCE.md` and `tests/feature_test.anl`); remaining
+  gaps are BBR, full RACK/spurious-loss refinements, ECN black-hole timeout,
+  multi-path scheduling and server certificate callbacks. The library remains
+  sans-IO: a host transport must supply datagrams and timers, as demonstrated
+  by `tests/udp_harness.c`.
 - **Copy boundary**: every C call copies caller input into AnLang-managed
   bytes (and copies results back where applicable). The library exposes no
   zero-copy view of caller memory; this is the main difference from the
@@ -343,7 +357,7 @@ replacement:
 `tests/capi_smoke.py` (ctypes). Current output:
 
 ```text
-capi_smoke: 531 checks, 0 failures
+capi_smoke: 594 checks, 0 failures
 capi_smoke: RFC 9001 vectors A.1-A.5 + 3 cipher suites (AES-128-GCM,
 AES-256-GCM, ChaCha20-Poly1305) checked through C ABI
 capi_smoke: differential corpus via C ABI: 440 frame cases, 500 header cases,
@@ -363,7 +377,9 @@ key update, plus all three cipher suites' short/Handshake round-trips, tamper
 rejection and key-update round-trips; header-protection mask/apply/remove;
 multi-packet datagrams; buffer-too-small/size-query paths; null/invalid handle
 and free paths; an in-process OpenSSL TLS handshake with bidirectional stream
-transfers, events, key update and close; server ALPN negotiation (matching
+transfers, events, key update and close; the ANQ-1..4 exports (session/0-RTT,
+Retry, stateless reset, CID/migration/preferred address, recovery/ECN/PMTU/
+pacing, v2/DATAGRAM/TP/stream control); server ALPN negotiation (matching
 `"h3"` on client and server, configured via constructor and pre-handshake
 setter, negotiated-ALPN query/size query, mismatch `"not-h3"` rejected with
 `no_application_protocol` error `0x178`, missing client ALPN offer rejected,
@@ -374,8 +390,8 @@ every verdict/field with `build/oracle_tool`.
 
 The existing AnLang test suites are unchanged and still pass:
 `./tests/run_tests.sh` (logic, vectors, conn, split, fuzz, frame/TP/header
-differential 440/314/500, session differential 132 cases with 122 exact
-matches and 10 classified divergences). The C ABI additions in
+differential 440/314/500, session differential 132 cases with 130 exact
+matches and 2 classified divergences). The C ABI additions in
 `wire.anl`/`aead.anl`/`conn.anl` are byte-buffer/zero-copy-view variants and
 preserve the existing AnLang API behavior.
 

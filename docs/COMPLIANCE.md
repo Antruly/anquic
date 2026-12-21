@@ -33,6 +33,9 @@ separately obtained build.
 | Connection-level differential | `tests/session_diff.py` + `tests/diff/oracle_session.c` | A full sans-IO ngtcp2 client/server TLS handshake with bidirectional STREAM exchange over the in-memory OpenSSL 3.5 QUIC TLS API, plus 132 synthetic 1-RTT frame packets encrypted under negotiated traffic secrets and compared by RFC 9000 transport error code. |
 | Split invariance | `tests/split_test.anl` | Client and server datagrams framed with a 4-byte length prefix and delivered in 1-, 7-, 13-, 64- and 1200-byte chunks, including full handshake, bidirectional stream data and FIN. |
 | Adversarial fuzz | `tests/fuzz_test.anl` | 2500 random/mutated datagrams plus an 80-round adversarial handshake sequence with truncated, mutated, duplicated and injected datagrams. |
+| Extension feature tests | `tests/feature_test.anl` | 158 assertions covering 0-RTT/session resumption (accept and reject), Retry, stateless reset generation/detection, tx/rx key update (including reordering/limits), CID rotation/migration/path validation/Preferred Address/NAT rebinding, loss recovery/NewReno/CUBIC/PTO, ECN, PMTU, pacing, QUIC v2 and version_information, DATAGRAM, configurable transport parameters, RESET_STREAM/STOP_SENDING/MAX_STREAMS, closing/draining and PTO drop/retransmission. |
+| C ABI smoke | `tests/capi_smoke.py` + `tests/capi_smoke.c` | 594 C ABI checks plus C11 header smoke through `build/libanquic.so`; includes the ANQ-1..4 exports, RFC 9001 vectors, differential replay through the C ABI and a TLS handshake/stream/close cycle. |
+| Real UDP loopback | `tests/udp_harness.c`, `tests/udp_harness.sh` | Real UDP loopback client/server from the C ABI: QUIC v1/TLS 1.3 handshake, five concurrent GET/POST streams with response verification and connection close, run directly and through a proxy that drops every 7th datagram. Test output observed: `make udp-test` passed repeatedly (20/20 consecutive runs on the lossy proxy after the duplicate-ACK/accounting fixes). |
 
 ## Classified divergences
 
@@ -52,10 +55,9 @@ here.  Counts are from the deterministic seeded corpora (`0x9001` for
 | `pkt_retry_token_representation` | 34 | Retry token length covers all bytes before the 16-byte integrity tag | reports `tokenlen = 0` in the header structure | RFC 9000 §17.2.5 defines the Retry Token as the variable-length token preceding the integrity tag; representation only. |
 | `pkt_short_header_without_pn_byte` | 6 | rejects | header decoder accepts a 1+DCID-length buffer | RFC 9000 §17.3.2 requires a packet number; a short header packet without a packet-number byte is truncated. |
 | `pkt_unknown_version_strict_semantics` | 7 | accepts header for dispatch | header decoder rejects/returns different status | Anti-amplification and Version Negotiation handling needs the unknown-version long header (RFC 9000 §17.2.1, §6). |
-| `pkt_unknown_version_type_mapping` | 12 | packet type from header bits | version-specific type mapping | Unknown versions cannot have a v1 type mapping; anquic reports the raw type bits. |
 | `tp_active_cid_limit_deferred` | 1 | rejects `active_connection_id_limit < 2` | accepted by the TP decoder | RFC 9000 §18.2 requires `TRANSPORT_PARAMETER_ERROR` for values below 2. |
 | `tp_duplicate_accepted_by_ngtcp2_decoder` | 5 | rejects duplicate parameters | decoder overwrites; connection may reject later | RFC 9000 §7.4.1 forbids duplicate transport parameters (`TRANSPORT_PARAMETER_ERROR`). |
-| `tp_udp_payload_min_deferred` | 4 | rejects `max_udp_payload_size < 1200` | accepted by the TP decoder | RFC 9000 §18.2 requires `TRANSPORT_PARAMETER_ERROR` for values below 1200. |
+| `tp_udp_payload_min_deferred` | 3 | rejects `max_udp_payload_size < 1200` | accepted by the TP decoder | RFC 9000 §18.2 requires `TRANSPORT_PARAMETER_ERROR` for values below 1200. |
 
 All other compared cases produce identical accept/reject verdicts and decoded
 fields/error classes.
@@ -82,10 +84,26 @@ both accept).  The remaining 2 are classified:
   packet (RFC 9000 §19.19).
 - Too-many-ACK-ranges is reported as `FRAME_ENCODING_ERROR` (RFC 9000 §19.3).
 
-## Known scope limitations
+## Extension coverage and remaining boundaries
 
-These are intentionally outside the current implementation and are not
-claimed as compliant:
+The ANQ-1..4 extension blocks below are implemented and covered by
+`tests/feature_test.anl`, `tests/capi_smoke.py` and the UDP harness; the
+boundaries listed in each bullet are the remaining gaps rather than a claim
+of full parity outside the described scope.
+
+### Transport / interop evidence (ANQ-5)
+
+The in-repository transport evidence is the real UDP loopback harness
+`tests/udp_harness.c` / `tests/udp_harness.sh` (`make udp-test`) over the public
+C ABI, with sockets and timers kept in the harness and the library still
+sans-IO. Independent network interop with an ngtcp2 or curl HTTP/3 endpoint
+was not possible in this environment: `/usr/bin/curl` is 8.5.0 built without
+HTTP/3 (`Protocols:` omits h3), and the workspace ngtcp2 build is library-only
+(`-DENABLE_LIB_ONLY=ON`) with no example client/server binaries. The
+independent-implementation evidence therefore remains the ngtcp2 in-memory
+TLS handshake and 1-RTT error-code differential (`tests/session_diff.py`),
+plus the corpus differential (`tests/diff_test.py`); no ngtcp2 network
+interop is claimed.
 
 - **0-RTT / session resumption** (ANQ-1): TLS session tickets are captured via
   OpenSSL's new-session callback and exposed as a bundle with remembered peer
@@ -185,9 +203,12 @@ claimed as compliant:
   non-minimal frame-type error-code precedence cases (130/132 exact 1-RTT
   matches in `session_diff.py`), and unknown-version header parsing now
   accepts v2 first-flight headers (updated counts in the tables below).
-- **ECN**, pacing, PMTUD probes and full persistent-congestion/NewReno parity
-  are not implemented; loss detection uses the RFC 9002 packet-threshold/time
-  threshold model with basic slow start/avoidance.
+- **Remaining recovery/CC/ECN/PMTU gaps**: BBR, full RFC 9002
+  spurious-loss/RACK refinements, ECN black-hole detection beyond ACK_ECN
+  count validation, PMTU probes above the peer's advertised
+  `max_udp_payload_size`, and multi-path scheduling are not implemented; loss
+  detection and congestion control use the RFC 9002 packet/time threshold,
+  NewReno and approximate CUBIC model described above.
 - **TLS**: certificate verification is available through
   `config_client_verify`/CA file for clients; the server loads a certificate
   chain and key.  Server-side ALPN selection is configurable through
@@ -197,8 +218,11 @@ claimed as compliant:
   missing ALPN offer rejects with `no_application_protocol`, RFC 7301 §3.2,
   QUIC CRYPTO_ERROR 0x178),
   while the legacy empty server ALPN configuration accepts the handshake
-  without selecting a protocol.  Server certificate verification callbacks
-  and session tickets/resumption are not exposed.
+  without selecting a protocol.  Session tickets/resumption and 0-RTT are
+  exposed through `conn_session`/`conn_set_session_ticket` and the C ABI
+  (`anq_conn_session_ticket`/`anq_conn_set_session_ticket`); server
+  certificate-verification callbacks and multi-certificate SNI are not
+  exposed.
 - **Split invariance** is tested at the datagram framing layer: `conn_recv`
   expects one complete QUIC datagram per call (a sans-IO datagram API has no
   partial-datagram state); reassembling a stream of length-prefixed datagrams
